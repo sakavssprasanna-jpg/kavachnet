@@ -1,0 +1,191 @@
+{
+  "model_version": "url-matter-ml-v3.r82-b84222ca",
+  "model_revision": 82,
+  "ml_model_mode": "featureunion-tfidf-calibrated-logreg+context-url",
+  "accuracy": 0.9582,
+  "precision": 0.9225,
+  "recall": 0.9924,
+  "f1": 0.9562,
+  "false_positive_rate": 0.071,
+  "brier_score": 0.0306,
+  "confusion_matrix": {
+    "tn": 144,
+    "fp": 11,
+    "fn": 1,
+    "tp": 131
+  },
+  "calibration_bins": [
+    {
+      "bin": "low (<0.35)",
+      "count": 140,
+      "mean_pred_prob": 0.0495,
+      "empirical_scam_rate": 0.0071
+    },
+    {
+      "bin": "mid (0.35-0.65)",
+      "count": 12,
+      "mean_pred_prob": 0.5265,
+      "empirical_scam_rate": 0.1667
+    },
+    {
+      "bin": "high (>=0.65)",
+      "count": 135,
+      "mean_pred_prob": 0.9484,
+      "empirical_scam_rate": 0.9556
+    }
+  ],
+  "total_samples": 287,
+  "unique_samples": 287,
+  "duplicate_count": 0,
+  "scam_samples": 132,
+  "safe_samples": 155,
+  "class_balance_ratio": 0.4599,
+  "user_trained_samples": 41,
+  "heldout_evaluation": {
+    "accuracy": 0.925,
+    "precision": 0.8696,
+    "recall": 1.0,
+    "f1": 0.9302,
+    "false_positive_rate": 0.15,
+    "brier_score": 0.0285,
+    "confusion_matrix": {
+      "tn": 17,
+      "fp": 3,
+      "fn": 0,
+      "tp": 20
+    },
+    "calibration_bins": [
+      {
+        "bin": "low (<0.35)",
+        "count": 17,
+        "mean_pred_prob": 0.0545,
+        "empirical_scam_rate": 0.0
+      },
+      {
+        "bin": "mid (0.35-0.65)",
+        "count": 2,
+        "mean_pred_prob": 0.5512,
+        "empirical_scam_rate": 0.0
+      },
+      {
+        "bin": "high (>=0.65)",
+        "count": 21,
+        "mean_pred_prob": 0.9777,
+        "empirical_scam_rate": 0.9524
+      }
+    ],
+    "total_samples": 40,
+    "scam_samples": 20,
+    "safe_samples": 20,
+    "leakage_overlap_count": 0
+  },
+  "trained_at_utc": "2026-12-23T17:26:58Z",
+  "top_learned_features": {
+    "scam_tokens": [
+      {
+        "token": "rs",
+        "weight": 1.468
+      },
+      {
+        "token": "at",
+        "weight": 0.787
+      },
+      {
+        "token": "pay",
+        "weight": 0.717
+      },
+      {
+        "token": "pay rs",
+        "weight": 0.679
+      },
+      {
+        "token": "https://futureinterns.com",
+        "weight": 0.622
+      },
+      {
+        "token": "000",
+        "weight": 0.575
+      },
+      {
+        "token": "https://onlinesbi-kyc-portal88.xyz/yono/login.php",
+        "weight": 0.539
+      },
+      {
+        "token": "immediately",
+        "weight": 0.536
+      }
+    ],
+    "safe_tokens": [
+      {
+        "token": "official",
+        "weight": 1.532
+      },
+      {
+        "token": "for",
+        "weight": 0.777
+      },
+      {
+        "token": "india",
+        "weight": 0.539
+      },
+      {
+        "token": "page",
+        "weight": 0.451
+      },
+      {
+        "token": "documentation",
+        "weight": 0.439
+      },
+      {
+        "token": "portal",
+        "weight": 0.438
+      },
+      {
+        "token": "never",
+        "weight": 0.426
+      },
+      {
+        "token": "https://trailhead.salesforce.com/users/trjha3/trailmixes/salesforce-developer-catalyst-v-3-0",
+        "weight": 0.404
+      }
+    ]
+  },
+  "recent_trained_samples": [
+    {
+      "text": "https://forms.gle/P5LgtPZEpkM5ZK377 4:21 Q Search Foryou Network FounderUfCyberDetenceZonePvt.L.. withCyberDefenceZonePvt.Ltd\u00b719h\u00b7 Edited\u00b7 RegistrationsareofficiallyOPEN! CyberDefenceZonePvt.Ltd.,in collaborationwith...more 2DAYSBOOTCAMPON Cyber Security Darkweb&Ethical Hacking LEARN\u00b7INVESTIGATE\u00b7SECURE 3&4February2027 Venue:lITPatna WhatYou'llGet 2 Days Hands-on Training Practical Exposure Real-World CyberSecurity IITPatna CampusVisit Exposure InternshipOpportunity Completion Certificate (SelectedParticipants) SCANTOREGISTER Cyber RakshakBook AnweshaFestVisit Discount ANWESHAFESTPASSDISCOUNT Special discountforAnweshaFestPassholders Register:forms.gle/P5LgtPZEpkM5ZK377 REGISTRATIONFEE HOSTEL+FOOD(EXTRA) 33 HireGen.lOlikes this \u00d7 SysslanITSolutions \u5341Follow Home Jobs Network Notifications More",
+      "label": 0,
+      "trap_type": "safe_official_resource",
+      "source": "user_feedback"
+    },
+    {
+      "text": "Your Classmates Are Already Applying\u2026 While some students scroll reels, Others are building their careers. Ask yourself: Do you want to compete or dominate? \ud83d\udcbc Internship in IT | Non-IT | Management | Science \ud83c\udf93 Government Approved Certifications \ud83d\udcb0 \u20b918,000 Stipend \ud83d\udcdd Recommendation Letter \ud83d\ude80 100% Placement Support Don\u2019t stay behind. https://forms.gle/kwyua4iu4QqrqasR6",
+      "label": 1,
+      "trap_type": "fake_job_internship_trap",
+      "source": "user_feedback"
+    },
+    {
+      "text": "Dear Team, PATHUB is conducting CODING Test- 9 for 2028 passout students from 21/12/26 , 6:00 PM to 21/12/26, 9:00 PM. (today) TestLink: *https://www.hackerrank.com/3rd-year-coding-assessment-9 I request you to circulate this information to 2028 pass out students for their participation. Faculty Coordinator: Mr.C.Sudheer. PATHUB",
+      "label": 0,
+      "trap_type": "safe_official_resource",
+      "source": "user_feedback"
+    },
+    {
+      "text": "Company name: Amazon Role: SDE Intern Batch Eligible: 2028 graduates Location: Bengaluru/Hyderabad/Delhi/Pune/Chennai Expected Stipend: INR 1.1 Lacs per month Apply Link: https://atoz.amazon/jobs/job/10627794?source=KrishanKumarLinkedin",
+      "label": 0,
+      "trap_type": "safe_official_resource",
+      "source": "user_feedback"
+    },
+    {
+      "text": "Company name: Philips Role: Data Engineering Intern Batch Eligible: 2027, 2028 & 2029 graduates Apply Link: https://philips.wd3.myworkdayjobs.com/jobs-and-careers/job/Chennai-ex-Madras/Data-Engeering---Interns_590725/ Do share with your Friends too",
+      "label": 0,
+      "trap_type": "safe_official_resource",
+      "source": "user_feedback"
+    },
+    {
+      "text": "Company name: Paypal Batch Eligible: 2028 graduates Machine Learning, AI Intern: https://paypal.eightfold.ai/careers/job/274924213809 Cyber Security Engineer Intern: https://paypal.eightfold.ai/careers/job/274924182109 Do share with your Friends too Join for more opportunities: https://whatsapp.com/channel/0029Vb75YXBIt5rn6dTs2D2i",
+      "label": 0,
+      "trap_type": "safe_official_resource",
+      "source": "user_feedback"
+    }
+  ]
+}
