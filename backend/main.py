@@ -51,16 +51,37 @@ app = FastAPI(
     description="Multi-modal scam detection, semantic NLP, URL/WHOIS forensics, and 1930 evidence sealing.",
 )
 
+_DEFAULT_LOCAL_ORIGINS = [
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+    "http://localhost:5174",
+    "http://127.0.0.1:5174",
+]
+_extra_cors_origins = [
+    origin.strip().rstrip("/")
+    for origin in os.getenv("KAVACHNET_CORS_ORIGINS", "").split(",")
+    if origin.strip()
+]
+_allow_wildcard_cors = "*" in _extra_cors_origins
+_allow_origins = (
+    ["*"]
+    if _allow_wildcard_cors
+    else list(dict.fromkeys([*_DEFAULT_LOCAL_ORIGINS, *_extra_cors_origins]))
+)
+_allow_origin_regex = (
+    None
+    if _allow_wildcard_cors
+    else (
+        os.getenv("KAVACHNET_CORS_ORIGIN_REGEX", "").strip()
+        or r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$"
+    )
+)
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "http://localhost:5173",
-        "http://127.0.0.1:5173",
-        "http://localhost:5174",
-        "http://127.0.0.1:5174",
-    ],
-    allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$",
-    allow_credentials=True,
+    allow_origins=_allow_origins,
+    allow_origin_regex=_allow_origin_regex,
+    allow_credentials=not _allow_wildcard_cors,
     allow_methods=["*"],
     allow_headers=["*"],
 )
