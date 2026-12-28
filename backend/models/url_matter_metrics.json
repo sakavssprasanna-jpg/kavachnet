@@ -1,6 +1,6 @@
 {
-  "model_version": "url-matter-ml-v3.r82-b84222ca",
-  "model_revision": 82,
+  "model_version": "url-matter-ml-v3.r87-b84222ca",
+  "model_revision": 87,
   "ml_model_mode": "featureunion-tfidf-calibrated-logreg+context-url",
   "accuracy": 0.9582,
   "precision": 0.9225,
@@ -79,7 +79,7 @@
     "safe_samples": 20,
     "leakage_overlap_count": 0
   },
-  "trained_at_utc": "2026-12-23T17:26:58Z",
+  "trained_at_utc": "2026-12-28T06:49:47Z",
   "top_learned_features": {
     "scam_tokens": [
       {

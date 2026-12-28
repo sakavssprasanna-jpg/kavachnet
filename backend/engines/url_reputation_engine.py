@@ -21,7 +21,7 @@ from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
-from urllib.parse import parse_qsl, urlencode, urljoin, urlparse, urlunparse
+from urllib.parse import parse_qsl, unquote, urlencode, urljoin, urlparse, urlunparse
 
 TRACKING_QUERY_EXACT = frozenset(
     {
@@ -1141,62 +1141,545 @@ def _extract_title_and_description(html_text: str) -> Tuple[Optional[str], Optio
     return title_val, desc_val
 
 
+_HTML_META_REFRESH_URL_RE = re.compile(
+    r"(?:^|;)\s*url\s*=\s*['\"]?([^'\"\s;>]+)", re.IGNORECASE
+)
+_HTML_SCRIPT_REDIRECT_RE = re.compile(
+    r"(?:window\s*\.\s*location(?:\s*\.\s*href)?|top\s*\.\s*location(?:\s*\.\s*href)?|location\s*\.\s*href)\s*=\s*['\"]([^'\"]+)['\"]"
+    r"|(?:window\s*\.\s*)?location\s*\.\s*(?:replace|assign)\s*\(\s*['\"]([^'\"]+)['\"]\s*\)",
+    re.IGNORECASE,
+)
+_HTML_SAFE_WARNING_SENTENCE_RE = re.compile(
+    r"\b(?:never\s+(?:share|enter|disclose|give|send|download|install|pay)|"
+    r"do\s+not\s+(?:share|enter|disclose|give|send|download|install|pay)|"
+    r"don't\s+(?:share|enter|disclose|give|send|download|install|pay)|"
+    r"fraudsters?\b|scammers?\b|beware\b|awareness\b|eppudu\b|cheppakandi\b|evvariki\b)\b",
+    re.IGNORECASE,
+)
+_HTML_OTP_PROMPT_RE = re.compile(
+    r"\b(?:enter|verify|submit|confirm|share|provide|type|input)\b[^.!?\n]{0,45}\b(?:otp|one[- ]time[- ]password|cvv)\b"
+    r"|\b(?:otp|cvv)\b[^.!?\n]{0,25}\b(?:required|verification|verify|needed)\b",
+    re.IGNORECASE,
+)
+_HTML_UPI_PIN_OR_PAY_RE = re.compile(
+    r"\b(?:enter|verify|confirm|submit|type)\b[^.!?\n]{0,45}\b(?:upi\s*pin|m-?pin|atm\s*pin)\b"
+    r"|\b(?:upi\s*pin|m-?pin)\b[^.!?\n]{0,25}\b(?:required|to\s+claim|to\s+receive)\b"
+    r"|\b(?:pay|send|transfer)\b[^.!?\n]{0,45}\b(?:registration\s+fee|verification\s+fee|processing\s+fee|security\s+deposit|₹\s*\d+|rs\.?\s*\d+)\b"
+    r"|\bscan\s+(?:this\s+)?qr\b[^.!?\n]{0,45}\b(?:pay|pin|claim|cashback)\b",
+    re.IGNORECASE,
+)
+_HTML_UPI_HANDLE_RE = re.compile(
+    r"\b[a-zA-Z0-9._-]{2,}@(?:oksbi|okaxis|okicici|okhdfcbank|ybl|ibl|axl|paytm|upi|apl|sbi|icici|hdfc|axis|kotak)\b",
+    re.IGNORECASE,
+)
+_HTML_APK_PROMPT_RE = re.compile(
+    r"\b(?:download|install|update|get)\b[^.!?\n]{0,50}(?:\.apk\b|\bapk\b|\bandroid\s+app\b)"
+    r"|[a-zA-Z0-9._-]+\.apk\b",
+    re.IGNORECASE,
+)
+_HTML_CLAIM_BRAND_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
+    ("SBI", re.compile(r"\b(?:sbi|state\s+bank\s+of\s+india)\b", re.IGNORECASE)),
+    ("HDFC", re.compile(r"\bhdfc(?:\s+bank)?\b", re.IGNORECASE)),
+    ("ICICI", re.compile(r"\bicici(?:\s+bank)?\b", re.IGNORECASE)),
+    ("AXIS", re.compile(r"\baxis\s+bank\b", re.IGNORECASE)),
+    ("FLIPKART", re.compile(r"\bflipkart\b", re.IGNORECASE)),
+    ("AMAZON", re.compile(r"\bamazon\b", re.IGNORECASE)),
+    ("TCS", re.compile(r"\b(?:tcs|tata\s+consultancy\s+services)\b", re.IGNORECASE)),
+    ("WIPRO", re.compile(r"\bwipro\b", re.IGNORECASE)),
+    ("INFOSYS", re.compile(r"\binfosys\b", re.IGNORECASE)),
+    ("MYNTRA", re.compile(r"\bmyntra\b", re.IGNORECASE)),
+    ("NYKAA", re.compile(r"\bnykaa\b", re.IGNORECASE)),
+    ("MEESHO", re.compile(r"\bmeesho\b", re.IGNORECASE)),
+    ("ZOMATO", re.compile(r"\bzomato\b", re.IGNORECASE)),
+    ("SWIGGY", re.compile(r"\bswiggy\b", re.IGNORECASE)),
+    ("PAYTM", re.compile(r"\bpaytm\b", re.IGNORECASE)),
+    ("PHONEPE", re.compile(r"\bphonepe\b", re.IGNORECASE)),
+    ("GOOGLE", re.compile(r"\bgoogle\b", re.IGNORECASE)),
+    ("UIDAI", re.compile(r"\b(?:uidai|aadhaar)\b", re.IGNORECASE)),
+    ("EPFO", re.compile(r"\bepfo\b", re.IGNORECASE)),
+    ("INDIA POST", re.compile(r"\bindia\s+post\b", re.IGNORECASE)),
+    ("MICROSOFT", re.compile(r"\bmicrosoft\b", re.IGNORECASE)),
+)
+_HTML_TWO_LEVEL_SUFFIXES = {"co.in", "org.in", "net.in", "gov.in", "ac.in", "edu.in", "co.uk", "com.au"}
+
+
+def _simple_reg_domain(hostname: str) -> str:
+    host = (hostname or "").strip().lower().rstrip(".")
+    parts = [p for p in host.split(".") if p]
+    if len(parts) <= 2:
+        return host
+    last_two = ".".join(parts[-2:])
+    if last_two in _HTML_TWO_LEVEL_SUFFIXES and len(parts) >= 3:
+        return ".".join(parts[-3:])
+    return last_two
+
+
+def _is_cross_domain_url(base_url: str, target_url: str) -> bool:
+    try:
+        base_host = (urlparse(base_url).hostname or "").lower()
+        target_parsed = urlparse(target_url)
+        target_scheme = (target_parsed.scheme or "").lower()
+        if target_scheme not in {"http", "https"}:
+            return False
+        target_host = (target_parsed.hostname or "").lower()
+        if not base_host or not target_host:
+            return False
+        return _simple_reg_domain(base_host) != _simple_reg_domain(target_host)
+    except Exception:
+        return False
+
+
+def _extract_html_page_signals(html_text: str, base_url: str) -> Dict[str, Any]:
+    """Bounded, zero-JS HTML signal extraction for forms, credentials, redirects, brands, and APK lures."""
+    signals: Dict[str, Any] = {
+        "has_password_input": False,
+        "sensitive_field_hints": [],
+        "form_actions": [],
+        "cross_domain_form_actions": [],
+        "meta_refresh_url": None,
+        "script_redirect_url": None,
+        "apk_links": [],
+        "page_otp_prompt": False,
+        "page_upi_pin_or_payment_prompt": False,
+        "page_upi_handles": [],
+        "page_apk_prompt": False,
+        "claimed_brands": [],
+    }
+    if not html_text:
+        return signals
+
+    class _PageSignalParser(HTMLParser):
+        def __init__(self) -> None:
+            super().__init__(convert_charrefs=True)
+            self.in_script = False
+            self.in_style = False
+            self.in_title = False
+            self.has_password_input = False
+            self.sensitive_hints: List[str] = []
+            self.form_actions: List[str] = []
+            self.meta_refresh_url: Optional[str] = None
+            self.script_chunks: List[str] = []
+            self.title_chunks: List[str] = []
+            self.text_chunks: List[str] = []
+            self.text_len = 0
+            self.apk_links: List[str] = []
+
+        def _add_hint(self, hint: str) -> None:
+            if hint not in self.sensitive_hints:
+                self.sensitive_hints.append(hint)
+
+        def handle_starttag(self, tag: str, attrs: List[Tuple[str, Optional[str]]]) -> None:
+            t = tag.lower()
+            attr_map = {k.lower(): (v or "") for k, v in attrs if k}
+            if t == "script":
+                self.in_script = True
+            elif t == "style":
+                self.in_style = True
+            elif t == "title":
+                self.in_title = True
+            elif t == "form":
+                raw_action = attr_map.get("action", "").strip()
+                if raw_action and not raw_action.startswith(("#", "javascript:", "mailto:")):
+                    resolved = urljoin(base_url, raw_action)
+                    if resolved not in self.form_actions and len(self.form_actions) < 5:
+                        self.form_actions.append(resolved)
+            elif t == "input":
+                in_type = attr_map.get("type", "").strip().lower()
+                hint_blob = " ".join(
+                    [
+                        attr_map.get("name", ""),
+                        attr_map.get("id", ""),
+                        attr_map.get("placeholder", ""),
+                        attr_map.get("aria-label", ""),
+                    ]
+                ).lower()
+                if in_type == "password" or re.search(r"\b(?:password|passcode|passwd)\b", hint_blob):
+                    self.has_password_input = True
+                    self._add_hint("password")
+                if re.search(r"\b(?:otp|one.?time.?pass|verification.?code)\b", hint_blob):
+                    self._add_hint("otp")
+                if re.search(r"\b(?:upi.?pin|mpin|m-pin|atm.?pin)\b", hint_blob):
+                    self._add_hint("upi_pin")
+                if re.search(r"\b(?:cvv|cvc)\b", hint_blob):
+                    self._add_hint("cvv")
+                if re.search(r"\b(?:emp.?id|employee.?id|staff.?id|corp.?id)\b", hint_blob):
+                    self._add_hint("emp_id")
+            elif t == "meta" and self.meta_refresh_url is None:
+                if attr_map.get("http-equiv", "").strip().lower() == "refresh":
+                    content = attr_map.get("content", "")
+                    m_ref = _HTML_META_REFRESH_URL_RE.search(content)
+                    if m_ref:
+                        raw_target = m_ref.group(1).strip()
+                        if raw_target and not raw_target.startswith(("#", "javascript:")):
+                            self.meta_refresh_url = urljoin(base_url, raw_target)
+            elif t == "a":
+                href = attr_map.get("href", "").strip()
+                if href and not href.startswith(("#", "javascript:", "mailto:")):
+                    resolved_href = urljoin(base_url, href)
+                    path_low = (urlparse(resolved_href).path or "").lower()
+                    if path_low.endswith(".apk") and resolved_href not in self.apk_links and len(self.apk_links) < 5:
+                        self.apk_links.append(resolved_href)
+
+        def handle_startendtag(self, tag: str, attrs: List[Tuple[str, Optional[str]]]) -> None:
+            self.handle_starttag(tag, attrs)
+
+        def handle_endtag(self, tag: str) -> None:
+            t = tag.lower()
+            if t == "script":
+                self.in_script = False
+            elif t == "style":
+                self.in_style = False
+            elif t == "title":
+                self.in_title = False
+
+        def handle_data(self, data: str) -> None:
+            if not data:
+                return
+            if self.in_script:
+                if sum(len(c) for c in self.script_chunks) < 6000:
+                    self.script_chunks.append(data[:1500])
+                return
+            if self.in_style:
+                return
+            if self.in_title:
+                self.title_chunks.append(data[:200])
+            if self.text_len < 4000:
+                piece = data[: 4000 - self.text_len]
+                self.text_chunks.append(piece)
+                self.text_len += len(piece)
+
+    try:
+        parser = _PageSignalParser()
+        parser.feed(html_text)
+        parser.close()
+    except Exception:
+        return signals
+
+    signals["has_password_input"] = bool(parser.has_password_input)
+    signals["sensitive_field_hints"] = list(parser.sensitive_hints)
+    signals["form_actions"] = list(parser.form_actions)
+    signals["cross_domain_form_actions"] = [
+        act for act in parser.form_actions if _is_cross_domain_url(base_url, act)
+    ]
+    signals["meta_refresh_url"] = parser.meta_refresh_url
+    signals["apk_links"] = list(parser.apk_links)
+
+    if parser.meta_refresh_url and (urlparse(parser.meta_refresh_url).path or "").lower().endswith(".apk"):
+        if parser.meta_refresh_url not in signals["apk_links"]:
+            signals["apk_links"].append(parser.meta_refresh_url)
+
+    script_blob = "\n".join(parser.script_chunks)
+    if script_blob:
+        m_js = _HTML_SCRIPT_REDIRECT_RE.search(script_blob)
+        if m_js:
+            raw_js_target = (m_js.group(1) or m_js.group(2) or "").strip()
+            if raw_js_target and not raw_js_target.startswith(("#", "javascript:")):
+                resolved_js = urljoin(base_url, raw_js_target)
+                signals["script_redirect_url"] = resolved_js
+                if (urlparse(resolved_js).path or "").lower().endswith(".apk") and resolved_js not in signals["apk_links"]:
+                    signals["apk_links"].append(resolved_js)
+
+    visible_text = " ".join(" ".join(parser.text_chunks).split())
+    title_text = " ".join(" ".join(parser.title_chunks).split())
+    brand_source = f"{title_text} {visible_text}".strip()
+    claimed: List[str] = []
+    for brand_name, pat in _HTML_CLAIM_BRAND_PATTERNS:
+        if pat.search(brand_source):
+            claimed.append(brand_name)
+    signals["claimed_brands"] = claimed[:6]
+
+    if visible_text:
+        sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+|\n+", visible_text) if s.strip()]
+        active_sentences = [s for s in sentences if not _HTML_SAFE_WARNING_SENTENCE_RE.search(s)]
+        active_text = " ".join(active_sentences)
+        if active_text:
+            signals["page_otp_prompt"] = bool(_HTML_OTP_PROMPT_RE.search(active_text))
+            upi_handles = sorted({m.group(0).lower() for m in _HTML_UPI_HANDLE_RE.finditer(active_text)})
+            signals["page_upi_handles"] = upi_handles[:5]
+            signals["page_upi_pin_or_payment_prompt"] = bool(
+                _HTML_UPI_PIN_OR_PAY_RE.search(active_text) or upi_handles
+            )
+            signals["page_apk_prompt"] = bool(
+                signals["apk_links"] or _HTML_APK_PROMPT_RE.search(active_text)
+            )
+    elif signals["apk_links"]:
+        signals["page_apk_prompt"] = True
+
+    return signals
+
+
 _NAT64_WELL_KNOWN_PREFIX = ipaddress.IPv6Network("64:ff9b::/96")
 
 
-def _validate_hop_target(raw_url: str) -> Tuple[bool, str, str]:
-    """SSRF validator returning `(allowed, status_code_or_ok, reason)`."""
-    trimmed = (raw_url or "").strip()
-    if not trimmed:
-        return False, "ERROR", "Empty URL"
-    parsed = urlparse(trimmed if "://" in trimmed else f"https://{trimmed}")
-    if parsed.scheme.lower() not in {"http", "https"}:
-        return False, "SSRF_BLOCKED", f"Blocked non-HTTP(S) scheme: {parsed.scheme}"
-    host = (parsed.hostname or "").strip().lower()
-    if not host:
-        return False, "ERROR", "Missing hostname"
-    if host in _INTERNAL_SSRF_HOSTS or host.endswith((".local", ".internal", ".localhost")):
-        return False, "SSRF_BLOCKED", f"Blocked internal hostname: {host}"
-    if host in _RESERVED_DOC_HOSTS or host.endswith(".example"):
-        return False, "SKIPPED", f"Reserved documentation host: {host}"
+class _SsrfBlockedError(Exception):
+    """Raised fail-closed when a socket connection attempts a disallowed or unpinned IP."""
 
-    def _ip_disallowed(ip_obj: Any) -> bool:
-        if isinstance(ip_obj, ipaddress.IPv6Address):
-            if ip_obj in _NAT64_WELL_KNOWN_PREFIX:
-                embedded_v4 = ipaddress.IPv4Address(ip_obj.packed[-4:])
-                return _ip_disallowed(embedded_v4)
-            if ip_obj.ipv4_mapped is not None:
-                return _ip_disallowed(ip_obj.ipv4_mapped)
-        return bool(
-            ip_obj.is_private
-            or ip_obj.is_loopback
-            or ip_obj.is_link_local
-            or ip_obj.is_multicast
-            or ip_obj.is_reserved
-            or ip_obj.is_unspecified
-            or (hasattr(ip_obj, "is_global") and not ip_obj.is_global)
-        )
+
+def _is_ip_disallowed(ip_obj: Any) -> bool:
+    if isinstance(ip_obj, ipaddress.IPv6Address):
+        if ip_obj in _NAT64_WELL_KNOWN_PREFIX:
+            embedded_v4 = ipaddress.IPv4Address(ip_obj.packed[-4:])
+            return _is_ip_disallowed(embedded_v4)
+        if ip_obj.ipv4_mapped is not None:
+            return _is_ip_disallowed(ip_obj.ipv4_mapped)
+    return bool(
+        ip_obj.is_private
+        or ip_obj.is_loopback
+        or ip_obj.is_link_local
+        or ip_obj.is_multicast
+        or ip_obj.is_reserved
+        or ip_obj.is_unspecified
+        or (hasattr(ip_obj, "is_global") and not ip_obj.is_global)
+    )
+
+
+def _resolve_and_validate_host_ips(
+    host: str, port: Optional[int] = None
+) -> Tuple[bool, str, str, List[str]]:
+    clean_host = (host or "").strip().strip("[]").lower()
+    if not clean_host:
+        return False, "ERROR", "Missing hostname", []
+    if clean_host in _INTERNAL_SSRF_HOSTS or clean_host.endswith(
+        (".local", ".internal", ".localhost")
+    ):
+        return False, "SSRF_BLOCKED", f"Blocked internal hostname: {clean_host}", []
+    if clean_host in _RESERVED_DOC_HOSTS or clean_host.endswith(".example"):
+        return False, "SKIPPED", f"Reserved documentation host: {clean_host}", []
 
     try:
-        ip_literal = ipaddress.ip_address(host)
-        if _ip_disallowed(ip_literal):
-            return False, "SSRF_BLOCKED", f"Blocked non-public IP: {host}"
-        return True, "OK", "OK"
+        ip_literal = ipaddress.ip_address(clean_host)
+        if _is_ip_disallowed(ip_literal):
+            return False, "SSRF_BLOCKED", f"Blocked non-public IP: {clean_host}", []
+        return True, "OK", "OK", [str(ip_literal)]
     except ValueError:
         pass
 
     try:
-        infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+        infos = socket.getaddrinfo(clean_host, port, type=socket.SOCK_STREAM)
         if not infos:
-            return False, "UNAVAILABLE", f"DNS resolution returned no records for {host}"
+            return False, "UNAVAILABLE", f"DNS resolution returned no records for {clean_host}", []
+        validated_ips: List[str] = []
+        seen_ips = set()
         for info in infos:
             addr = info[4][0]
-            ip_obj = ipaddress.ip_address(addr.split("%", 1)[0])
-            if _ip_disallowed(ip_obj):
-                return False, "SSRF_BLOCKED", f"DNS resolved to blocked non-public IP ({addr})"
+            ip_str = str(addr).split("%", 1)[0]
+            ip_obj = ipaddress.ip_address(ip_str)
+            if _is_ip_disallowed(ip_obj):
+                return (
+                    False,
+                    "SSRF_BLOCKED",
+                    f"DNS resolved to blocked non-public IP ({ip_str})",
+                    [],
+                )
+            norm_ip = str(ip_obj)
+            if norm_ip not in seen_ips:
+                seen_ips.add(norm_ip)
+                validated_ips.append(norm_ip)
+        if not validated_ips:
+            return False, "UNAVAILABLE", f"DNS resolution returned no usable IPs for {clean_host}", []
+        return True, "OK", "OK", validated_ips
     except Exception:
-        return False, "UNAVAILABLE", f"DNS lookup failed or network offline for {host}"
-    return True, "OK", "OK"
+        return False, "UNAVAILABLE", f"DNS lookup failed or network offline for {clean_host}", []
+
+
+def _validate_hop_target_with_ips(raw_url: str) -> Tuple[bool, str, str, List[str]]:
+    """SSRF validator returning `(allowed, status_code_or_ok, reason, validated_ips)`."""
+    trimmed = (raw_url or "").strip()
+    if not trimmed:
+        return False, "ERROR", "Empty URL", []
+    parsed = urlparse(trimmed if "://" in trimmed else f"https://{trimmed}")
+    if parsed.scheme.lower() not in {"http", "https"}:
+        return False, "SSRF_BLOCKED", f"Blocked non-HTTP(S) scheme: {parsed.scheme}", []
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        return False, "ERROR", "Missing hostname", []
+    return _resolve_and_validate_host_ips(host, parsed.port)
+
+
+def _validate_hop_target(raw_url: str) -> Tuple[bool, str, str]:
+    """SSRF validator returning `(allowed, status_code_or_ok, reason)`."""
+    allowed, status, reason, _ips = _validate_hop_target_with_ips(raw_url)
+    return allowed, status, reason
+
+
+def _build_pinned_httpx_transport(
+    timeout_sec: float,
+) -> Tuple[Any, Any]:
+    """Creates an httpx transport backed by a fail-closed IP-pinned httpcore SyncBackend."""
+    import httpcore  # type: ignore
+    import httpx  # type: ignore
+
+    class _PinnedPublicNetworkBackend(httpcore.SyncBackend):
+        def __init__(self) -> None:
+            self._pinned_lock = threading.Lock()
+            self._pinned_by_host: Dict[str, List[str]] = {}
+            self.last_connected_ip: Optional[str] = None
+
+        def pin_host(self, host: str, ips: List[str]) -> None:
+            clean = (host or "").strip().strip("[]").lower()
+            with self._pinned_lock:
+                self._pinned_by_host[clean] = list(ips)
+
+        def connect_tcp(
+            self,
+            host: str,
+            port: int,
+            timeout: Optional[float] = None,
+            local_address: Optional[str] = None,
+            socket_options: Any = None,
+        ) -> Any:
+            clean = (host or "").strip().strip("[]").lower()
+            with self._pinned_lock:
+                pinned_ips = list(self._pinned_by_host.get(clean) or [])
+
+            if not pinned_ips:
+                ok, _st, reason, resolved_ips = _resolve_and_validate_host_ips(clean, port)
+                if not ok or not resolved_ips:
+                    raise _SsrfBlockedError(reason)
+                pinned_ips = resolved_ips
+                with self._pinned_lock:
+                    self._pinned_by_host[clean] = list(pinned_ips)
+
+            validated_candidates: List[str] = []
+            for ip_str in pinned_ips:
+                try:
+                    ip_obj = ipaddress.ip_address(str(ip_str).split("%", 1)[0])
+                except ValueError as exc:
+                    raise _SsrfBlockedError(f"Invalid pinned IP address: {ip_str}") from exc
+                if _is_ip_disallowed(ip_obj):
+                    raise _SsrfBlockedError(f"Blocked non-public pinned IP: {ip_obj}")
+                validated_candidates.append(str(ip_obj))
+
+            if not validated_candidates:
+                raise _SsrfBlockedError(f"No validated public IP candidates for {clean}")
+
+            last_exc: Optional[Exception] = None
+            for target_ip in validated_candidates:
+                try:
+                    # Connect directly to the validated IP while preserving Host header & TLS SNI on the origin
+                    stream = super().connect_tcp(
+                        target_ip,
+                        port,
+                        timeout=timeout,
+                        local_address=local_address,
+                        socket_options=socket_options,
+                    )
+                    self.last_connected_ip = target_ip
+                    return stream
+                except Exception as exc:
+                    last_exc = exc
+            if last_exc is not None:
+                raise last_exc
+            raise _SsrfBlockedError(f"Failed to connect to validated IPs for {clean}")
+
+    class _PinnedPublicTransport(httpx.HTTPTransport):
+        def __init__(self, backend: _PinnedPublicNetworkBackend) -> None:
+            super().__init__(
+                verify=True,
+                trust_env=False,
+                http1=True,
+                http2=False,
+                limits=httpx.Limits(max_connections=4, max_keepalive_connections=0),
+                retries=0,
+            )
+            ssl_context = httpx.create_ssl_context(verify=True, trust_env=False)
+            self._pool.close()
+            self._pool = httpcore.ConnectionPool(
+                ssl_context=ssl_context,
+                max_connections=4,
+                max_keepalive_connections=0,
+                keepalive_expiry=0.0,
+                http1=True,
+                http2=False,
+                retries=0,
+                network_backend=backend,
+            )
+
+    backend = _PinnedPublicNetworkBackend()
+    transport = _PinnedPublicTransport(backend)
+    return transport, backend
+
+
+_APK_MIME_TYPES = frozenset(
+    {
+        "application/vnd.android.package-archive",
+        "application/x-apk",
+    }
+)
+_CD_FILENAME_STAR_RE = re.compile(
+    r"filename\*\s*=\s*(?:[a-zA-Z0-9_-]+'')?([^;]+)",
+    re.IGNORECASE,
+)
+_CD_FILENAME_RE = re.compile(
+    r'filename\s*=\s*(?:"([^"]+)"|\'([^\']+)\'|([^;\s]+))',
+    re.IGNORECASE,
+)
+
+
+def _extract_download_metadata(
+    url: str, headers: Any
+) -> Dict[str, Any]:
+    """Inspects Content-Type and Content-Disposition headers safely without reading binary bodies."""
+    raw_ctype = (headers.get("content-type") or "").strip()
+    mime_type = raw_ctype.split(";", 1)[0].strip().lower()
+    raw_cdisp = (headers.get("content-disposition") or "").strip()
+
+    cdisp_filename = ""
+    if raw_cdisp:
+        m_star = _CD_FILENAME_STAR_RE.search(raw_cdisp)
+        if m_star:
+            cdisp_filename = unquote(m_star.group(1).strip().strip("\"'"))
+        else:
+            m_fn = _CD_FILENAME_RE.search(raw_cdisp)
+            if m_fn:
+                cdisp_filename = (
+                    m_fn.group(1) or m_fn.group(2) or m_fn.group(3) or ""
+                ).strip()
+    if cdisp_filename:
+        cdisp_filename = cdisp_filename.replace("\\", "/").rsplit("/", 1)[-1].strip()
+
+    path_segment = (urlparse(url).path or "").rsplit("/", 1)[-1].strip()
+    url_filename = unquote(path_segment) if "." in path_segment else ""
+    suggested_filename = cdisp_filename or url_filename
+
+    apk_indicators: List[str] = []
+    if mime_type in _APK_MIME_TYPES:
+        apk_indicators.append("APK_MIME_TYPE")
+    if cdisp_filename.lower().endswith(".apk"):
+        apk_indicators.append("APK_CONTENT_DISPOSITION")
+    elif (
+        url_filename.lower().endswith(".apk")
+        and mime_type
+        and "text/html" not in mime_type
+        and "application/xhtml" not in mime_type
+    ):
+        apk_indicators.append("APK_URL_EXTENSION")
+
+    is_apk_download = bool(
+        "APK_MIME_TYPE" in apk_indicators
+        or "APK_CONTENT_DISPOSITION" in apk_indicators
+        or "APK_URL_EXTENSION" in apk_indicators
+    )
+    return {
+        "content_type": mime_type or None,
+        "content_disposition": raw_cdisp or None,
+        "download_filename": suggested_filename or None,
+        "is_apk_download": is_apk_download,
+        "apk_indicators": apk_indicators,
+    }
+
+
+def _redirect_visit_key(raw_url: str) -> str:
+    parsed = urlparse((raw_url or "").strip())
+    scheme = (parsed.scheme or "https").lower()
+    host = (parsed.hostname or "").lower()
+    port = parsed.port
+    default_port = 443 if scheme == "https" else 80
+    netloc = host if (port is None or port == default_port) else f"{host}:{port}"
+    path = parsed.path or "/"
+    if len(path) > 1 and path.endswith("/"):
+        path = path.rstrip("/")
+    return urlunparse((scheme, netloc, path, "", parsed.query, ""))
 
 
 def is_safe_public_target(raw_url: str) -> Tuple[bool, str]:
@@ -1241,8 +1724,13 @@ def inspect_live_url_metadata(
             "cross_domain_redirect": False,
         }
 
+    bounded_timeout = min(2.0, max(0.2, float(timeout_sec)))
+    fetch_start_mono = time.monotonic()
+
     # Check SSRF guard BEFORE env-skip so localhost / 169.254.169.254 are always explicitly flagged SSRF_BLOCKED
-    initial_allowed, initial_status, initial_reason = _validate_hop_target(base_url)
+    initial_allowed, initial_status, initial_reason, initial_ips = _validate_hop_target_with_ips(
+        base_url
+    )
     if not initial_allowed and initial_status == "SSRF_BLOCKED":
         return {
             "fetch_status": "SSRF_BLOCKED",
@@ -1306,19 +1794,69 @@ def inspect_live_url_metadata(
                     _LIVE_META_CACHE.popitem(last=False)
         return res
 
-    bounded_timeout = min(2.0, max(0.2, float(timeout_sec)))
     bounded_bytes = min(51200, max(1024, int(max_bytes)))
     bounded_hops = min(4, max(0, int(max_redirects)))
     current_url = base_url if "://" in base_url else f"https://{base_url}"
     redirect_hops: List[str] = []
+    visited_keys = {_redirect_visit_key(current_url)}
+    deadline_mono = fetch_start_mono + bounded_timeout
 
+    transport = None
+    pinned_backend = None
     try:
         import httpx  # type: ignore
 
-        with httpx.Client(timeout=bounded_timeout, follow_redirects=False) as client:
+        is_real_httpx_client = getattr(httpx.Client, "__module__", "").startswith("httpx")
+        if is_real_httpx_client:
+            try:
+                transport, pinned_backend = _build_pinned_httpx_transport(bounded_timeout)
+            except Exception:
+                return _store_cache(
+                    {
+                        "fetch_status": "ERROR",
+                        "http_status": None,
+                        "final_url": current_url,
+                        "redirect_hops": redirect_hops,
+                        "page_title": None,
+                        "meta_description": None,
+                        "source": "HOST_PATH_RULE",
+                        "reason": "Fail-closed: unable to initialize IP-pinned HTTP transport.",
+                        "cross_domain_redirect": False,
+                    }
+                )
+
+        client_kwargs: Dict[str, Any] = {
+            "timeout": bounded_timeout,
+            "follow_redirects": False,
+            "trust_env": False,
+        }
+        if transport is not None:
+            client_kwargs["transport"] = transport
+
+        with httpx.Client(**client_kwargs) as client:
             for hop_idx in range(bounded_hops + 1):
-                if hop_idx > 0:
-                    hop_ok, hop_status, hop_reason = _validate_hop_target(current_url)
+                remaining_budget = deadline_mono - time.monotonic()
+                if remaining_budget <= 0.01:
+                    return _store_cache(
+                        {
+                            "fetch_status": "TIMEOUT",
+                            "http_status": None,
+                            "final_url": current_url,
+                            "redirect_hops": redirect_hops,
+                            "page_title": None,
+                            "meta_description": None,
+                            "source": "HOST_PATH_RULE",
+                            "reason": "Live URL fetch exceeded cumulative timeout budget.",
+                            "cross_domain_redirect": False,
+                        }
+                    )
+
+                if hop_idx == 0:
+                    hop_ips = initial_ips
+                else:
+                    hop_ok, hop_status, hop_reason, hop_ips = _validate_hop_target_with_ips(
+                        current_url
+                    )
                     if not hop_ok:
                         return _store_cache(
                             {
@@ -1334,9 +1872,33 @@ def inspect_live_url_metadata(
                             }
                         )
 
+                if pinned_backend is not None and hop_ips:
+                    cur_host = (urlparse(current_url).hostname or "").strip().lower()
+                    pinned_backend.pin_host(cur_host, hop_ips)
+
+                remaining_budget = deadline_mono - time.monotonic()
+                if remaining_budget <= 0.01:
+                    return _store_cache(
+                        {
+                            "fetch_status": "TIMEOUT",
+                            "http_status": None,
+                            "final_url": current_url,
+                            "redirect_hops": redirect_hops,
+                            "page_title": None,
+                            "meta_description": None,
+                            "source": "HOST_PATH_RULE",
+                            "reason": "Live URL fetch exceeded cumulative timeout budget.",
+                            "cross_domain_redirect": False,
+                        }
+                    )
+
+                hop_timeout = httpx.Timeout(
+                    remaining_budget, connect=min(remaining_budget, 1.2)
+                )
                 with client.stream(
                     "GET",
                     current_url,
+                    timeout=hop_timeout,
                     headers={
                         "User-Agent": "KavachNetInspector/1.2 (+no-js-safe)",
                         "Accept": "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
@@ -1362,6 +1924,23 @@ def inspect_live_url_metadata(
                         next_url = urljoin(current_url, location.strip())
                         redirect_hops.append(current_url)
                         current_url = next_url
+                        next_key = _redirect_visit_key(next_url)
+                        if next_key in visited_keys:
+                            return _store_cache(
+                                {
+                                    "fetch_status": "ERROR",
+                                    "http_status": status_code,
+                                    "final_url": current_url,
+                                    "redirect_hops": redirect_hops,
+                                    "redirect_loop": True,
+                                    "page_title": None,
+                                    "meta_description": None,
+                                    "source": "HOST_PATH_RULE",
+                                    "reason": f"Redirect loop detected targeting previously visited URL ({next_url}).",
+                                    "cross_domain_redirect": False,
+                                }
+                            )
+                        visited_keys.add(next_key)
                         if hop_idx == bounded_hops:
                             return _store_cache(
                                 {
@@ -1438,24 +2017,56 @@ def inspect_live_url_metadata(
                             }
                         )
 
-                    ctype = (resp.headers.get("content-type") or "").lower()
-                    if ctype and "text/html" not in ctype and "application/xhtml" not in ctype:
-                        return _store_cache(
-                            {
-                                "fetch_status": "OK",
-                                "http_status": status_code,
-                                "final_url": current_url,
-                                "redirect_hops": redirect_hops,
-                                "page_title": None,
-                                "meta_description": None,
-                                "source": "LIVE_METADATA",
-                                "reason": f"Non-HTML response ({ctype.split(';', 1)[0]}); body read skipped.",
-                                "cross_domain_redirect": False,
-                            }
-                        )
+                    dl_meta = _extract_download_metadata(current_url, resp.headers)
+                    ctype = str(dl_meta.get("content_type") or "")
+                    if dl_meta.get("is_apk_download") or (
+                        ctype and "text/html" not in ctype and "application/xhtml" not in ctype
+                    ):
+                        if dl_meta.get("is_apk_download"):
+                            fname = dl_meta.get("download_filename") or "unknown.apk"
+                            mime_note = ctype or "unspecified"
+                            reason_msg = (
+                                f"Android APK download detected (filename={fname}, "
+                                f"content-type={mime_note}); binary body read skipped."
+                            )
+                        else:
+                            reason_msg = f"Non-HTML response ({ctype}); body read skipped."
+                        non_html_payload: Dict[str, Any] = {
+                            "fetch_status": "OK",
+                            "http_status": status_code,
+                            "final_url": current_url,
+                            "redirect_hops": redirect_hops,
+                            "page_title": None,
+                            "meta_description": None,
+                            "source": "LIVE_METADATA",
+                            "reason": reason_msg,
+                            "cross_domain_redirect": False,
+                            "content_type": dl_meta.get("content_type"),
+                            "content_disposition": dl_meta.get("content_disposition"),
+                            "download_filename": dl_meta.get("download_filename"),
+                            "is_apk_download": bool(dl_meta.get("is_apk_download")),
+                            "apk_indicators": list(dl_meta.get("apk_indicators") or []),
+                        }
+                        if pinned_backend is not None and pinned_backend.last_connected_ip:
+                            non_html_payload["resolved_ip"] = pinned_backend.last_connected_ip
+                        return _store_cache(non_html_payload)
 
                     collected = bytearray()
                     for chunk in resp.iter_bytes():
+                        if time.monotonic() > deadline_mono:
+                            return _store_cache(
+                                {
+                                    "fetch_status": "TIMEOUT",
+                                    "http_status": None,
+                                    "final_url": current_url,
+                                    "redirect_hops": redirect_hops,
+                                    "page_title": None,
+                                    "meta_description": None,
+                                    "source": "HOST_PATH_RULE",
+                                    "reason": "Live URL fetch exceeded cumulative timeout budget.",
+                                    "cross_domain_redirect": False,
+                                }
+                            )
                         if not chunk:
                             continue
                         remaining = bounded_bytes - len(collected)
@@ -1467,19 +2078,41 @@ def inspect_live_url_metadata(
 
                     html_chunk = bytes(collected).decode("utf-8", errors="ignore")
                     title, desc = _extract_title_and_description(html_chunk)
-                    return _store_cache(
-                        {
-                            "fetch_status": "OK",
-                            "http_status": status_code,
-                            "final_url": current_url,
-                            "redirect_hops": redirect_hops,
-                            "page_title": title,
-                            "meta_description": desc,
-                            "source": "LIVE_METADATA",
-                            "reason": "Fetched live HTML metadata safely.",
-                            "cross_domain_redirect": False,
-                        }
-                    )
+                    page_signals = _extract_html_page_signals(html_chunk, current_url)
+                    ok_payload: Dict[str, Any] = {
+                        "fetch_status": "OK",
+                        "http_status": status_code,
+                        "final_url": current_url,
+                        "redirect_hops": redirect_hops,
+                        "page_title": title,
+                        "meta_description": desc,
+                        "source": "LIVE_METADATA",
+                        "reason": "Fetched live HTML metadata safely.",
+                        "cross_domain_redirect": False,
+                        "content_type": dl_meta.get("content_type"),
+                        "content_disposition": dl_meta.get("content_disposition"),
+                        "download_filename": dl_meta.get("download_filename"),
+                        "is_apk_download": False,
+                        "apk_indicators": [],
+                        "page_signals": page_signals,
+                    }
+                    if pinned_backend is not None and pinned_backend.last_connected_ip:
+                        ok_payload["resolved_ip"] = pinned_backend.last_connected_ip
+                    return _store_cache(ok_payload)
+    except _SsrfBlockedError as exc:
+        return _store_cache(
+            {
+                "fetch_status": "SSRF_BLOCKED",
+                "http_status": None,
+                "final_url": current_url,
+                "redirect_hops": redirect_hops,
+                "page_title": None,
+                "meta_description": None,
+                "source": "HOST_PATH_RULE",
+                "reason": str(exc) or "Blocked SSRF connection to non-public or unpinned IP.",
+                "cross_domain_redirect": False,
+            }
+        )
     except Exception as exc:
         cls_name = type(exc).__name__.lower()
         if "timeout" in cls_name or isinstance(exc, TimeoutError):
@@ -1509,6 +2142,13 @@ def inspect_live_url_metadata(
                 "cross_domain_redirect": False,
             }
         )
+
+    finally:
+        if transport is not None:
+            try:
+                transport.close()
+            except Exception:
+                pass
 
     return _store_cache(
         {
@@ -1593,7 +2233,43 @@ def build_destination_preview(
             "open_safety": "DO_NOT_OPEN",
             "source": source,
         }
-    elif u_class == "BENIGN" or (url_item.get("is_official") and scheme == "https"):
+    elif lm.get("fetch_status") == "SSRF_BLOCKED":
+        target_label = final_host or host
+        preview = {
+            "summary": (
+                f"Blocked unsafe redirect from {host} targeting restricted private/internal network ({target_label}) — "
+                "do not open."
+                if has_redirect
+                else f"Blocked unsafe destination on {host} targeting restricted private/internal network — do not open."
+            ),
+            "category": "SUSPICIOUS_LINK",
+            "open_safety": "DO_NOT_OPEN",
+            "source": source,
+        }
+    elif lm.get("is_apk_download"):
+        fname = str(lm.get("download_filename") or "Android package (.apk)")
+        target_label = final_host or host
+        if url_item.get("is_official") and scheme == "https" and not has_redirect:
+            preview = {
+                "summary": (
+                    f"Verified official HTTPS domain {host} serves an Android APK download ({fname}) — "
+                    "verify package authenticity before installing."
+                ),
+                "category": "OFFICIAL_SITE",
+                "open_safety": "VERIFY_FIRST",
+                "source": source,
+            }
+        else:
+            preview = {
+                "summary": (
+                    f"Delivers an Android .apk download ({fname}) from an unverified destination ({target_label}) — "
+                    "do not install unverified APK files."
+                ),
+                "category": "SUSPICIOUS_LINK",
+                "open_safety": "DO_NOT_OPEN",
+                "source": source,
+            }
+    elif u_class == "BENIGN" or (url_item.get("is_official") and scheme == "https" and u_class not in {"SUSPICIOUS", "MALICIOUS"}):
         preview = {
             "summary": f"Opens the verified official HTTPS portal on {host} (path: {path}).",
             "category": "OFFICIAL_SITE",
@@ -1695,7 +2371,7 @@ def build_destination_preview(
 
     if resolved_title:
         preview["page_title"] = resolved_title
-        if not threat_hit and u_class != "MALICIOUS":
+        if not threat_hit and u_class not in {"MALICIOUS", "SUSPICIOUS"} and preview.get("open_safety") != "DO_NOT_OPEN":
             redirect_suffix = (
                 f" (redirected from {host} to {final_host})"
                 if has_redirect and final_host and final_host != host
@@ -1704,10 +2380,69 @@ def build_destination_preview(
             preview["summary"] = (
                 f"Opens live page \"{resolved_title}\" on {final_host or host}{redirect_suffix}."
             )
-    elif fetch_ok and has_redirect and final_host and final_host != host and not threat_hit and u_class != "MALICIOUS":
+    elif fetch_ok and has_redirect and final_host and final_host != host and not threat_hit and u_class not in {"MALICIOUS", "SUSPICIOUS"} and preview.get("open_safety") != "DO_NOT_OPEN" and not lm.get("is_apk_download"):
         preview["summary"] = (
             f"Redirects from {host} to {final_host} (HTTP {lm.get('http_status')}); verify the final destination."
         )
+    if (
+        not threat_hit
+        and u_class != "MALICIOUS"
+        and lm.get("fetch_status") != "SSRF_BLOCKED"
+        and not lm.get("is_apk_download")
+        and (u_class == "SUSPICIOUS" or not (url_item.get("is_official") and scheme == "https"))
+    ):
+        ps = lm.get("page_signals") or {}
+        l_flags = set(url_item.get("lexical_flags") or [])
+        if (
+            "PAGE_OTP_HARVEST" in l_flags
+            or "PAGE_UPI_PIN_OR_PAYMENT" in l_flags
+            or "PAGE_BRAND_MISMATCH" in l_flags
+            or "CROSS_DOMAIN_FORM_ACTION" in l_flags
+            or "HTML_APK_DOWNLOAD_LURE" in l_flags
+            or "HTML_CLIENT_REDIRECT" in l_flags
+            or "PAGE_PASSWORD_FORM" in l_flags
+        ):
+            preview["category"] = "SUSPICIOUS_LINK"
+            if (
+                "PAGE_OTP_HARVEST" in l_flags
+                or "PAGE_UPI_PIN_OR_PAYMENT" in l_flags
+                or "PAGE_BRAND_MISMATCH" in l_flags
+                or "CROSS_DOMAIN_FORM_ACTION" in l_flags
+                or "HTML_APK_DOWNLOAD_LURE" in l_flags
+                or risk_score >= 45.0
+            ):
+                preview["open_safety"] = "DO_NOT_OPEN"
+            if "HTML_APK_DOWNLOAD_LURE" in l_flags or ps.get("apk_links"):
+                preview["summary"] = (
+                    f"Page on {host} promotes or links to an unverified Android .apk download — "
+                    "do not download or install."
+                )
+            elif "PAGE_BRAND_MISMATCH" in l_flags:
+                brands = ", ".join(ps.get("claimed_brands") or ["a trusted brand"])
+                preview["summary"] = (
+                    f"Page on {host} claims to represent {brands} despite an unverified domain — "
+                    "do not enter credentials or OTPs."
+                )
+            elif "CROSS_DOMAIN_FORM_ACTION" in l_flags:
+                preview["summary"] = (
+                    f"Page on {host} submits form data to an external domain — "
+                    "do not enter passwords or sensitive details."
+                )
+            elif "PAGE_OTP_HARVEST" in l_flags or "PAGE_UPI_PIN_OR_PAYMENT" in l_flags:
+                preview["summary"] = (
+                    f"Page on {host} requests OTP, UPI PIN, or payment details on an unverified site — "
+                    "do not open or submit."
+                )
+            elif "HTML_CLIENT_REDIRECT" in l_flags:
+                preview["summary"] = (
+                    f"Page on {host} triggers an automatic client-side redirect to another destination — "
+                    "verify before opening."
+                )
+            elif "PAGE_PASSWORD_FORM" in l_flags:
+                preview["summary"] = (
+                    f"Page on {host} presents a password login form on an unverified domain — "
+                    "do not enter credentials."
+                )
     return preview
 
 
@@ -1718,6 +2453,7 @@ def build_url_matter_recommendations(
     has_active_cred_or_pin: bool = False,
     has_payment_or_coercion: bool = False,
     has_threat_combo: bool = False,
+    trap_type: str = "",
 ) -> List[str]:
     """Builds 2-3 concise, context-aware recommendations without contradicting indicator audits."""
     previews = [u.get("destination_preview") or {} for u in url_analyses]
@@ -1772,6 +2508,16 @@ def build_url_matter_recommendations(
         recs = [
             "Continue accessing official portals over HTTPS and verify exact domain spelling before signing in.",
             "Never share OTPs or UPI PINs if later requested unexpectedly.",
+        ]
+    elif verdict == "NEEDS_CONTEXT" and trap_type == "unverified_gift_or_bonus_link":
+        recs = [
+            "Verify the sender and festival gift, voucher, or payroll bonus link directly on the company's official HR portal or verified brand app before opening.",
+            "Never enter Employee IDs, passwords, OTPs, or UPI PINs on unverified external pages.",
+        ]
+    elif verdict == "VERIFY_FIRST" and trap_type == "official_domain_apk_verify_first":
+        recs = [
+            "Domain identity is verified via the official HTTPS allowlist, but authorized APK distribution and package signing cannot be verified automatically.",
+            "Install mobile apps via official app stores (e.g., Google Play) or verify the official SHA-256 checksum on the vendor's website before installing.",
         ]
     elif verdict == "VERIFY_FIRST" and url_analyses and all(
         u.get("url_classification") == "BENIGN" or u.get("reputation") == "VERIFIED_OFFICIAL"

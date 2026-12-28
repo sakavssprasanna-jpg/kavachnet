@@ -113,7 +113,7 @@ export interface DestinationPreview {
 export interface ExtractedUrlScore {
   url: string;
   scam_probability: number;
-  verdict: 'SCAM_TRAP' | 'SUSPICIOUS' | 'SAFE' | 'UNKNOWN' | 'ATS_PORTAL' | 'VERIFY_FIRST';
+  verdict: 'SCAM_TRAP' | 'SUSPICIOUS' | 'SAFE' | 'UNKNOWN' | 'ATS_PORTAL' | 'VERIFY_FIRST' | 'NEEDS_CONTEXT';
   url_classification?: 'MALICIOUS' | 'SUSPICIOUS' | 'BENIGN' | 'UNKNOWN' | 'ATS_PORTAL' | 'VERIFY_FIRST';
   reputation?: string;
   hostname?: string;
@@ -146,12 +146,13 @@ export interface NlpAnalysisResult {
   engineMode?: string;
   triggerPhrases: string[];
   detectedCategory: string;
-  mlVerdict?: 'SCAM_TRAP' | 'SUSPICIOUS' | 'SAFE' | 'UNKNOWN' | 'VERIFY_FIRST';
+  mlVerdict?: 'SCAM_TRAP' | 'SUSPICIOUS' | 'SAFE' | 'UNKNOWN' | 'VERIFY_FIRST' | 'NEEDS_CONTEXT';
   urlClassification?: 'MALICIOUS' | 'SUSPICIOUS' | 'BENIGN' | 'UNKNOWN' | 'ATS_PORTAL' | 'VERIFY_FIRST' | 'NO_URL';
   urlStatus?: string;
   scamProbability?: number;
   matterProbability?: number;
   detectedTrapType?: string;
+  reasonCodes?: string[];
   plainSummary?: string;
   topLearnedSignals?: string[];
   highlightedPhrases?: string[];

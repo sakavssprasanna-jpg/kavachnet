@@ -263,7 +263,7 @@ export function extractUrlsFromText(text: string): string[] {
 }
 
 interface BackendUrlMatterScanResponse {
-  verdict: 'SCAM_TRAP' | 'SUSPICIOUS' | 'SAFE' | 'UNKNOWN' | 'VERIFY_FIRST';
+  verdict: 'SCAM_TRAP' | 'SUSPICIOUS' | 'SAFE' | 'UNKNOWN' | 'VERIFY_FIRST' | 'NEEDS_CONTEXT';
   ui_verdict: VerdictLevel;
   summary?: string;
   url_classification?: 'MALICIOUS' | 'SUSPICIOUS' | 'BENIGN' | 'UNKNOWN' | 'ATS_PORTAL' | 'VERIFY_FIRST' | 'NO_URL';
@@ -271,6 +271,7 @@ interface BackendUrlMatterScanResponse {
   scam_probability: number;
   matter_probability: number;
   detected_trap_type: string;
+  reason_codes?: string[];
   top_learned_signals: string[];
   highlighted_phrases?: string[];
   detected_evidence?: string[];
@@ -353,6 +354,9 @@ const TRAP_TYPE_LABELS: Record<string, string> = {
   lookalike_redirect_phishing: 'Lookalike / Credential Phishing Trap',
   otp_credential_scam: 'OTP / Credential Harvesting Scam',
   qr_otp_payment_trap: 'QR / UPI PIN / OTP Payment Trap',
+  digital_arrest_impersonation: 'Digital Arrest / Authority Impersonation',
+  unverified_payment_context: 'Unverified Payment Context (Missing Official Verification)',
+  ambiguous_credential_mention: 'Ambiguous Credential Mention (Verify Context)',
   unencrypted_auth_or_structural_caution: 'Unencrypted HTTP / Structural Caution (Not Confirmed Malicious)',
   unconfirmed_ml_review: 'Unconfirmed / Review Manually',
   urgency_only_review: 'Standalone Urgency — Review Manually',
@@ -449,6 +453,7 @@ export async function analyzeUrlMatter(
       scamProbability: remote.scam_probability,
       matterProbability: remote.matter_probability,
       detectedTrapType: remote.detected_trap_type,
+      reasonCodes: remote.reason_codes,
       plainSummary: remote.summary,
       topLearnedSignals: remote.top_learned_signals,
       highlightedPhrases: remote.highlighted_phrases,
@@ -893,6 +898,14 @@ export async function analyzeUrlMatter(
     scamProbability: Number((fbScore / 100).toFixed(4)),
     matterProbability: Number((fbScore / 100).toFixed(4)),
     detectedTrapType: fbTrap,
+    reasonCodes:
+      fbUiVerdict === 'SAFE'
+        ? ['NO_THREAT_INDICATORS_DETECTED']
+        : fbMlVerdict === 'VERIFY_FIRST' || fbMlVerdict === 'UNKNOWN'
+          ? ['INSUFFICIENT_VERIFICATION_EVIDENCE']
+          : fallback.lexicalFlags && fallback.lexicalFlags.length > 0
+            ? fallback.lexicalFlags.slice(0, 4)
+            : ['OFFLINE_HEURISTIC_RISK_SIGNAL'],
     plainSummary: fbPlainSummary,
     detectedCategory: TRAP_TYPE_LABELS[fbTrap] || fallback.detectedCategory,
     topLearnedSignals: fallback.triggerPhrases.slice(0, 6),

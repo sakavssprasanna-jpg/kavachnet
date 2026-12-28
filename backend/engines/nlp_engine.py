@@ -342,7 +342,11 @@ AUTHORITY_PATTERNS: List[Tuple[str, float]] = [
 
 # Informational / defensive phrases common in real Indian bank SMS alerts
 BENIGN_BANK_DISCLAIMER_REGEX = re.compile(
-    r"(?:never\s+asks?\s+for\s+otp|do\s+not\s+share\s+(?:your\s+)?otp|credited\s+with\s+(?:rs|inr|₹)|available\s+bal|avl\s+bal|thank\s+you\s+for\s+banking)",
+    r"(?:never\s+asks?\s+for\s+(?:your\s+)?(?:otp|pin|cvv|password)|"
+    r"(?:do\s+not|never)\s+share\s+(?:your\s+)?(?:otp|pin|cvv|password|it|them)|"
+    r"(?:otp|upi\s*pin|cvv|password)s?\s+should\s+never\s+be\s+shared|"
+    r"(?:cheppakandi|ivvakandi|cheyakandi|adagaru)|"
+    r"credited\s+with\s+(?:rs|inr|₹)|available\s+bal|avl\s+bal|thank\s+you\s+for\s+banking)",
     re.IGNORECASE,
 )
 
@@ -517,9 +521,9 @@ class NlpScamEngine:
         has_benign_disclaimer = bool(BENIGN_BANK_DISCLAIMER_REGEX.search(clean))
         if has_benign_disclaimer and urgency_score == 0.0:
             coercion_hits = [
-                h for h in coercion_hits if h.lower() != "otp"
+                h for h in coercion_hits if h.lower() not in {"otp", "upi pin", "share otp", "enter otp"}
             ]
-            coercion_score = max(0.0, coercion_score - 0.16)
+            coercion_score = max(0.0, coercion_score - 0.26)
 
         has_threat_or_action = (
             urgency_score >= 0.14 or coercion_score >= 0.16

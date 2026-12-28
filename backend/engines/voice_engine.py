@@ -56,6 +56,8 @@ IMPERSONATION_PATTERNS: List[Tuple[str, float]] = [
     ("warrant", 0.22),
     ("inspector", 0.18),
     ("enforcement directorate", 0.22),
+    ("ed notice", 0.22),
+    ("cyber cell", 0.22),
 ]
 
 COERCION_ISOLATION_PATTERNS: List[Tuple[str, float]] = [
@@ -85,6 +87,12 @@ COERCION_ISOLATION_PATTERNS: List[Tuple[str, float]] = [
     ("immediately", 0.14),
     ("urgently", 0.14),
     ("anydesk", 0.24),
+    ("teamviewer", 0.24),
+    ("quicksupport", 0.26),
+    ("quick support", 0.26),
+    ("rustdesk", 0.24),
+    ("screen share", 0.24),
+    ("screen sharing", 0.24),
     ("registration fee", 0.28),
     ("training fee", 0.28),
     ("security deposit", 0.26),
@@ -1544,18 +1552,41 @@ class VoiceGuardEngine:
 
         if not has_spoken_matter:
             claimed_agency = "Unverified Media (No Speech Detected)"
-        elif "cbi" in low_txt or "trai" in low_txt:
+        elif verdict != "SAFE" and ("cbi" in low_txt or "trai" in low_txt or "సీబీఐ" in resolved_transcript or "ట్రాయ్" in resolved_transcript):
             claimed_agency = "TRAI / CBI Special Crime Branch"
-        elif "police" in low_txt or "cyber crime" in low_txt:
+        elif verdict != "SAFE" and ("police" in low_txt or "cyber crime" in low_txt or "cyber cell" in low_txt or "పోలీసు" in resolved_transcript or "సైబర్ క్రైమ్" in resolved_transcript):
             claimed_agency = "Claimed Police / Cyber Crime Cell"
-        elif "customs" in low_txt or "fedex" in low_txt:
+        elif verdict != "SAFE" and ("enforcement directorate" in low_txt or "ed notice" in low_txt or "pmla" in low_txt):
+            claimed_agency = "Claimed Enforcement Directorate (ED)"
+        elif verdict != "SAFE" and ("customs" in low_txt or "fedex" in low_txt):
             claimed_agency = "Claimed Customs / Courier Dept"
-        elif "rbi" in low_txt or ("bank" in low_txt and verdict != "SAFE"):
-            claimed_agency = "Claimed RBI / Banking Official"
-        elif verdict == "SAFE" and (
-            authentic_signals
+        elif verdict != "SAFE" and (
+            "rbi" in low_txt
+            or "reserve bank" in low_txt
             or any(
-                k in low_txt
+                p in low_txt
+                for p in (
+                    "calling from bank",
+                    "calling from the bank",
+                    "from your bank",
+                    "bank official",
+                    "bank manager",
+                    "bank representative",
+                    "bank customer care",
+                    "bank support",
+                    "sbi",
+                    "hdfc",
+                    "icici",
+                    "axis bank",
+                )
+            )
+        ):
+            claimed_agency = "Claimed RBI / Banking Official"
+        elif (
+            verdict == "SAFE"
+            and "Fraud-awareness or protective safety warning context" not in (ml_res.get("signals") or [])
+            and any(
+                re.search(rf"\b{re.escape(k)}\b", low_txt) if len(k) <= 3 else k in low_txt
                 for k in (
                     "naukri",
                     "linkedin",
@@ -1566,6 +1597,21 @@ class VoiceGuardEngine:
                     "notice period",
                     "hr",
                     "interview",
+                    "delivery partner",
+                    "delivery executive",
+                    "service center",
+                    "branch counter",
+                    "appointment",
+                    "hdfc",
+                    "sbi",
+                    "icici",
+                    "tcs",
+                    "infosys",
+                    "wipro",
+                    "amazon",
+                    "flipkart",
+                    "swiggy",
+                    "zomato",
                 )
             )
         ):
@@ -1575,9 +1621,15 @@ class VoiceGuardEngine:
                 else "LinkedIn / HR Recruiter"
                 if "linkedin" in low_txt
                 else "HR / Interview Coordinator"
-                if any(k in low_txt for k in ("hr", "interview", "ctc", "notice period", "face-to-face", "face to face", "walk-in"))
+                if (
+                    re.search(r"\bhr\b", low_txt)
+                    or re.search(r"\bctc\b", low_txt)
+                    or any(k in low_txt for k in ("interview", "notice period", "face-to-face", "face to face", "walk-in"))
+                )
                 else "Standard Verified Caller"
             )
+        elif verdict == "SAFE":
+            claimed_agency = "Unverified Caller"
         elif any(
             k in low_txt
             for k in (
@@ -1592,9 +1644,12 @@ class VoiceGuardEngine:
         ):
             claimed_agency = "Group Invite / Recruitment Caller"
         else:
-            claimed_agency = (
-                "Unverified Authority Caller" if risk_score >= 35 else "Standard Caller"
-            )
+            if risk_score >= 35:
+                claimed_agency = (
+                    "Unverified Authority Caller" if imp_conf > 0.0 else "Unverified Caller"
+                )
+            else:
+                claimed_agency = "Standard Caller"
 
         upi_ids = list(dict.fromkeys(UPI_REGEX.findall(resolved_transcript))) if has_spoken_matter else []
         phones = list(dict.fromkeys(PHONE_REGEX.findall(resolved_transcript))) if has_spoken_matter else []

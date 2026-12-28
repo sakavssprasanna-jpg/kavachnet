@@ -8,6 +8,8 @@ import logging
 import os
 import re
 import shutil
+import tempfile
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -29,6 +31,75 @@ HELDOUT_EVAL_PATH = BACKEND_DIR / "data" / "url_matter_heldout_eval.json"
 MODEL_DIR = BACKEND_DIR / "models"
 MODEL_PATH = MODEL_DIR / "url_matter_model.joblib"
 METRICS_PATH = MODEL_DIR / "url_matter_metrics.json"
+_TRAINING_LOCK = threading.RLock()
+
+
+def _safe_replace(src: Path, dst: Path) -> None:
+    last_exc: Optional[Exception] = None
+    for attempt in range(5):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError as exc:
+            last_exc = exc
+            time.sleep(0.05 * (attempt + 1))
+    try:
+        shutil.copy2(src, dst)
+        src.unlink(missing_ok=True)
+    except Exception:
+        if last_exc:
+            raise last_exc
+        raise
+
+
+def _atomic_write_json(target_path: Path, payload: Any) -> None:
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(target_path.parent),
+        prefix=f".{target_path.name}.",
+        suffix=".tmp",
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(payload, f, indent=2, ensure_ascii=False)
+            f.flush()
+            try:
+                os.fsync(f.fileno())
+            except OSError:
+                pass
+        _safe_replace(tmp_path, target_path)
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+
+def _validate_url_matter_candidate(
+    model_path: Path,
+    metrics_path: Path,
+    heldout_metrics: Optional[Dict[str, Any]],
+) -> None:
+    import joblib  # type: ignore
+
+    if heldout_metrics is not None and int(heldout_metrics.get("leakage_overlap_count") or 0) > 0:
+        raise ValueError(
+            f"Candidate rejected: held-out leakage detected ({heldout_metrics.get('leakage_overlap_count')} overlapping samples)."
+        )
+    loaded = joblib.load(model_path)
+    if not isinstance(loaded, dict):
+        raise ValueError("Candidate rejected: model artifact is not a dictionary.")
+    for key in ("pipeline", "scam_trap_labels", "metrics"):
+        if key not in loaded or loaded[key] is None:
+            raise ValueError(f"Candidate rejected: missing required artifact key '{key}'.")
+    pipeline = loaded["pipeline"]
+    if not hasattr(pipeline, "predict_proba"):
+        raise ValueError("Candidate rejected: pipeline lacks predict_proba().")
+    classes = set(getattr(pipeline, "classes_", []))
+    if not {0, 1}.issubset(classes):
+        raise ValueError(f"Candidate rejected: expected classes {{0, 1}}, got {sorted(classes)}.")
+    with metrics_path.open("r", encoding="utf-8") as mf:
+        parsed_metrics = json.load(mf)
+    if not isinstance(parsed_metrics, dict) or "model_version" not in parsed_metrics:
+        raise ValueError("Candidate rejected: invalid metrics JSON.")
 
 URL_EXTRACT_REGEX = re.compile(
     r"(?:https?://|www\.)[^\s<>\"'\]\)]+", re.IGNORECASE
@@ -40,6 +111,7 @@ SCAM_TRAP_TYPES = (
     "lookalike_redirect_phishing",
     "otp_credential_scam",
     "qr_otp_payment_trap",
+    "digital_arrest_impersonation",
 )
 
 SHORTENER_DOMAINS = frozenset(
@@ -48,48 +120,143 @@ SHORTENER_DOMAINS = frozenset(
 
 _SENSITIVE_ITEM_PATTERN = (
     r"(?:(?:banking|bank|online|net\s*banking|login|account|profile|uan|security|atm|upi|6-digit|4-digit|sms|aadhaar|verification|sensitive|these)\s+)?"
-    r"(?:credentials?|login\s+details|account\s+details|sensitive\s+details|details|"
-    r"passwords?|passcodes?|m-?pins?|upi\s*pins?|atm\s*pins?|pins?|cvv|one[- ]time\s*passwords?|otps?|card\s+numbers?|customer\s+ids?)"
+    r"(?:credentials?|login\s+details|account\s+details|bank(?:ing)?\s+details|card\s+details|net\s*banking\s+details|sensitive\s+details|details|"
+    r"passwords?|passcodes?|m-?pins?|upi\s*pins?|atm\s*pins?|pins?|cvv|one[- ]time\s*passwords?|otps?|card\s+numbers?|"
+    r"customer\s+ids?|employee\s+ids?|emp\s+ids?|staff\s+ids?|corporate\s+ids?|user\s*names?|user\s*ids?)"
 )
 
 _SENSITIVE_CORE_NO_GENERIC_DETAILS = (
     r"(?:(?:banking|bank|online|net\s*banking|login|account|profile|uan|security|atm|upi|6-digit|4-digit|sms|aadhaar|verification)\s+)?"
-    r"(?:credentials?|login\s+details|account\s+details|sensitive\s+details|"
-    r"passwords?|passcodes?|m-?pins?|upi\s*pins?|atm\s*pins?|cvv|one[- ]time\s*passwords?|otps?|card\s+numbers?|customer\s+ids?)"
+    r"(?:credentials?|login\s+details|account\s+details|bank(?:ing)?\s+details|card\s+details|net\s*banking\s+details|sensitive\s+details|"
+    r"passwords?|passcodes?|m-?pins?|upi\s*pins?|atm\s*pins?|pins?(?!\s*code)|cvv|one[- ]time\s*passwords?|otps?|card\s+numbers?|"
+    r"customer\s+ids?|employee\s+ids?|emp\s+ids?|staff\s+ids?|corporate\s+ids?|user\s*names?|user\s*ids?)"
 )
 
-_ITEM_LIST_SEP = r"(?:\s*,\s*(?:or|and)\s+|\s*,\s*|\s+(?:or|and)\s+)"
+_ITEM_LIST_SEP = r"(?:\s*,\s*(?:or|and|mariyu|leda|leka)\s+|\s*,\s*|\s+(?:or|and|mariyu|leda|leka)\s+)"
+
+_SENSITIVE_ITEM_LIST = (
+    rf"(?:(?:your|mee|mi|the|an?)\s+)?{_SENSITIVE_ITEM_PATTERN}"
+    rf"(?:{_ITEM_LIST_SEP}(?:(?:your|mee|mi|the|an?)\s+)?{_SENSITIVE_ITEM_PATTERN})*"
+)
+
+_SENSITIVE_CORE_LIST = (
+    rf"(?:(?:your|mee|mi|the|an?)\s+)?{_SENSITIVE_CORE_NO_GENERIC_DETAILS}"
+    rf"(?:{_ITEM_LIST_SEP}(?:(?:your|mee|mi|the|an?)\s+)?{_SENSITIVE_CORE_NO_GENERIC_DETAILS})*"
+)
+
+_TELUGU_PROHIBITION_VERBS = (
+    r"(?:(?:share|send|enter|type|submit|forward|provide|disclose|pass)\s+)?"
+    r"(?:cheppakandi|chepakandi|ivvakandi|ivakandi|cheyakandi|cheyyakandi|"
+    r"chesukokandi|cheppoddu|ivvoddu|cheyoddu|cheyyoddu|pampakandi|"
+    r"pampinchakandi|pampoddu|pettakandi|cheyaddu|ivvaddu|pampaddu|pettavaddu|"
+    r"cheyavaddu|cheyakudadu|cheyyakudadu|ivvakudadu|ivva\s+kudadu|"
+    r"cheppakudadu|cheppa\s+kudadu|pampakudadu|pampa\s+kudadu|pettukokandi)"
+)
+
+_WARNING_INTERVENING_BRIDGE = (
+    r"(?:(?:(?!\b(?:never|not|don't|avoid|no)\b)[a-z0-9-]+\s+){1,5}?"
+    r"(?:along\s+with|as\s+well\s+as|together\s+with|plus|and|with)\s+)?"
+)
 
 _SAFETY_WARNING_RE = re.compile(
     rf"(?:"
-    rf"(?:[a-z]+\s+){{0,3}}?(?:will\s+)?never\s+(?:ask|asks|call|calls|text|texts|request|requests|tell|tells|email|emails|sms|message)(?:\s+asking)?(?:\s+you)?(?:\s+to\s+(?:disclose|share|provide|give|send|enter|reveal|submit))?(?:\s+for)?\s+(?:your\s+)?{_SENSITIVE_ITEM_PATTERN}(?:{_ITEM_LIST_SEP}(?:your\s+)?{_SENSITIVE_ITEM_PATTERN})*|"
-    rf"(?:never(?:\s+ever)?|do\s+not|don't|must\s+not|should\s+not)\s+(?:share|disclose|reveal|give|provide|send|tell|forward|read\s+out|enter|submit|type)\s+(?:it|this|(?:your\s+)?{_SENSITIVE_ITEM_PATTERN}(?:{_ITEM_LIST_SEP}(?:your\s+)?{_SENSITIVE_ITEM_PATTERN})*)(?:\s+with\s+anyone)?|"
-    rf"keep\s+(?:your\s+)?{_SENSITIVE_ITEM_PATTERN}(?:{_ITEM_LIST_SEP}(?:your\s+)?{_SENSITIVE_ITEM_PATTERN})*\s+(?:confidential|secret|private|safe)|"
+    # Institution disclaimers ("Our bank will never ask...", "Banks do not ask for your OTP...")
+    rf"(?:[a-z]+\s+){{0,5}}?(?:will\s+never|do\s+not|does\s+not|won't|don't|cannot|never)(?:\s+ever)?\s+"
+    rf"(?:ask|asks|call|calls|text|texts|request|requests|tell|tells|email|emails|sms|message|require)"
+    rf"(?:\s+asking)?(?:\s+you)?(?:\s+to\s+(?:disclose|share|provide|give|send|enter|reveal|submit|log\s*in(?:\s+(?:with|using))?|sign\s+in(?:\s+(?:with|using))?|authenticate(?:\s+(?:with|using))?))?(?:\s+for)?\s+"
+    rf"{_WARNING_INTERVENING_BRIDGE}{_SENSITIVE_ITEM_LIST}|"
+    # Direct imperatives ("Never share your OTP", "Do not disclose them", "Never click X or share your PIN")
+    rf"(?:never(?:\s+ever)?|do\s+not|don't|must\s+not|should\s+not)\s+"
+    rf"(?:(?:click|open|tap|follow|download|install|respond\s+to|reply\s+to|trust|visit)"
+    rf"(?:(?!\b(?:but|however|instead|otherwise)\b)[^.;!?\n]){{0,55}}?\b(?:or|and|nor)\s+)?"
+    rf"(?:share|disclose|reveal|give|provide|send|tell|forward|read\s+out|enter|submit|type|log\s*in(?:\s+(?:with|using))?|sign\s+in(?:\s+(?:with|using))?|authenticate(?:\s+(?:with|using))?)\s+"
+    rf"(?:it|this|them|such\s+details|those|that|{_WARNING_INTERVENING_BRIDGE}{_SENSITIVE_ITEM_LIST})"
+    rf"(?:\s+(?:with|to)\s+(?:anyone|strangers|callers?|unknown\s+\w+))?(?:\s+(?:via|on|through)\s+(?:external|unknown|unverified)\s+(?:links?|sites?|urls?|forms?))?|"
+    rf"(?:avoid|stop|refrain\s+from|without)\s+"
+    rf"(?:sharing|disclosing|revealing|giving|providing|sending|telling|entering|submitting|typing|logging\s+in(?:\s+(?:with|using))?|signing\s+in(?:\s+(?:with|using))?|authenticating(?:\s+(?:with|using))?)\s+"
+    rf"(?:it|this|them|these|{_WARNING_INTERVENING_BRIDGE}{_SENSITIVE_ITEM_LIST})(?:\s+(?:with|to)\s+anyone)?|"
+    rf"(?:never(?:\s+ever)?|do\s+not|don't|avoid|stop|without)\s+[^.;!?\n]{{0,55}}?\b"
+    rf"(?:by|upon|after|through|via|into)\s+(?:entering|re-?entering|sharing|providing|giving|sending|submitting|typing|confirming|disclosing|replying(?:\s+with)?)\s+"
+    rf"{_WARNING_INTERVENING_BRIDGE}{_SENSITIVE_ITEM_LIST}|"
+    rf"(?:keep|protect|safeguard|guard|secure)\s+{_SENSITIVE_ITEM_LIST}"
+    rf"(?:\s+(?:confidential|secret|private|safe))?|"
     rf"(?:do\s+not|don't|never)\s+(?:enter|use)\s+(?:your\s+)?(?:upi\s*pin|pin)\s+to\s+(?:receive|claim)|"
-    rf"(?:if\s+anyone\s+asks(?:\s+you)?(?:\s+to\s+(?:share|disclose|provide|give|send|tell))?(?:\s+for)?|beware\s+of\s+(?:anyone|calls?|messages?)\s+asking\s+for)\s+(?:your\s+)?{_SENSITIVE_ITEM_PATTERN}(?:{_ITEM_LIST_SEP}(?:your\s+)?{_SENSITIVE_ITEM_PATTERN})*"
+    # Passive prohibition & educational security definitions ("OTPs should never be shared", "OTP is strictly confidential")
+    rf"{_SENSITIVE_ITEM_LIST}\s+(?:should|must)\s+(?:never|not)\s+be\s+"
+    rf"(?:shared|disclosed|revealed|given|provided|sent|entered|told|forwarded|submitted)|"
+    rf"{_SENSITIVE_ITEM_LIST}\s+(?:is|are|helps?|serves?\s+as)\s+[^.;!?\n]{{0,80}}?"
+    rf"\b(?:confidential|private|secret|temporary|one[- ]time|two[- ]factor|2fa|multi[- ]factor|mfa|authentication|"
+    rf"security\s+(?:code|pin|feature|layer|measure)|never\s+(?:shared|required|needed|asked|used\s+to\s+receive)|"
+    rf"for\s+(?:your\s+)?(?:own|personal|security|verification|authentication)\s+(?:use|login|only)?|"
+    rf"authoriz(?:e|ing)\s+outgoing|protect(?:s|ing)?\s+(?:your\s+)?(?:account|users?|transactions?)|prevent(?:ing)?\s+(?:fraud|unauthorized))\b|"
+    rf"\b(?:two[- ]factor|2fa|multi[- ]factor|mfa)\s+authentication\b[^.;!?\n]{{0,45}}?(?:uses?|sends?|generates?|relies\s+on)\s+{_SENSITIVE_ITEM_LIST}|"
+    # Anti-scam warnings & third-person fraud-awareness descriptions ("Scammers often ask for OTP...", "Beware of anyone asking...")
+    rf"(?:if\s+anyone\s+asks(?:\s+you)?(?:\s+to\s+(?:share|disclose|provide|give|send|tell))?(?:\s+for)?|"
+    rf"beware\s+of\s+(?:anyone|calls?|messages?|scammers?|fraudsters?)\s+(?:asking|trying\s+to\s+\w+)\s+for)\s+"
+    rf"{_SENSITIVE_ITEM_LIST}|"
+    rf"\b(?:scammers?|fraudsters?|phishers?|cyber\s*criminals?|attackers?|con\s*artists?|mosagallu)\b[^.;!?\n]{{0,95}}?"
+    rf"(?:ask(?:ing)?(?:\s+you)?(?:\s+for)?|steal(?:ing)?|harvest(?:ing)?|collect(?:ing)?|trick\s+(?:you|users?|people|victims?)\s+into\s+(?:sharing|giving|sending|entering)|"
+    rf"adugutaru|adugutunnaru|adagavachu|dongilistaru|cheppamani\s+adugutaru)\s*"
+    rf"{_SENSITIVE_ITEM_LIST}"
+    rf"(?:\s+(?:by|through|using|with|under)\s+(?:creating|using|fake)?\s*[^.;!?\n]{{0,35}}?\b(?:panic|urgency|urgent\s+\w+|pressure|fear|deadlines?)\b)?|"
+    # Telugu-English ("Teluglish") protective warnings & negated institution disclaimers
+    rf"(?:\b(?:evariki|evaritho|evarikaina|asalu|assalu|eppudu|epudu|jagratta)\b[^.;!?\n]{{0,28}}?)?"
+    rf"{_SENSITIVE_ITEM_LIST}(?:[^.;!?\n]{{0,65}}?)\b{_TELUGU_PROHIBITION_VERBS}\b|"
+    rf"\b(?:bank|banks?|police|sbi|hdfc|icici|axis|kotak|pnb|trai|cbi|ed|customs|rbi|college|support|staff|adhikarulu|officers?|officials?|vallu|vaallu)\b[^.;!?\n]{{0,65}}?"
+    rf"(?:epudu|eppudu|eppatiki|asalu|assalu|kuda|kooda)?\s*{_SENSITIVE_ITEM_LIST}(?:[^.;!?\n]{{0,40}}?)\b(?:adagaru|adagaaru|adugaru|adugaaru|adagadu|adagaledu|koraru)\b"
     rf")",
     re.IGNORECASE,
 )
 
 _REQUEST_MODIFIERS = (
-    r"(?:(?:all|any|the|your|my|our|current|latest|new|registered|exact|active|valid|secret|personal)\s+)*"
+    r"(?:(?:all|any|the|your|my|our|current|latest|new|registered|exact|active|valid|secret|personal|mee|mi)\s+)*"
+)
+
+_INTERVENING_OBJ_BRIDGE = (
+    r"(?:(?:(?!\b(?:never|not|don't|avoid|no)\b)[a-z0-9-]+\s+){1,9}?"
+    r"(?:along\s+with|as\s+well\s+as|together\s+with|with|plus|and|,|&)\s+)"
 )
 
 _REQUEST_VERB_PATTERN = (
     r"(?:"
-    r"asked(?:\s+(?:me|us|you))?\s+(?:to\s+(?:reply(?:\s+(?:to\s+(?:this\s+)?(?:message|sms|email|text))?)?\s+with|share|provide|give|send|forward|tell|read\s+out|enter|submit|disclose|confirm)|for)|"
-    r"asking(?:\s+(?:me|us|you))?\s+(?:to\s+(?:reply(?:\s+(?:to\s+(?:this\s+)?(?:message|sms|email|text))?)?\s+with|share|provide|give|send|forward|tell|read\s+out|enter|submit|disclose)|for)|"
-    r"(?:told|instructed|forced|pressured|wanted)\s+(?:me|us|you)\s+to\s+(?:reply(?:\s+(?:to\s+(?:this\s+)?(?:message|sms|email|text))?)?\s+with|share|provide|give|send|forward|tell|read\s+out|enter|submit|disclose)|"
+    r"asked(?:\s+(?:me|us|you))?\s+(?:to\s+(?:reply(?:\s+(?:to\s+(?:this\s+)?(?:message|sms|email|text))?)?\s+with|share|provide|give|send|forward|tell|read\s+out|enter|submit|disclose|confirm|log\s*in\s+(?:with|using)|sign\s+in\s+(?:with|using)|authenticate\s+(?:with|using))|for)|"
+    r"asking(?:\s+(?:me|us|you))?\s+(?:to\s+(?:reply(?:\s+(?:to\s+(?:this\s+)?(?:message|sms|email|text))?)?\s+with|share|provide|give|send|forward|tell|read\s+out|enter|submit|disclose|log\s*in\s+(?:with|using)|sign\s+in\s+(?:with|using)|authenticate\s+(?:with|using))|for)|"
+    r"(?:told|instructed|forced|pressured|wanted)\s+(?:me|us|you)\s+to\s+(?:reply(?:\s+(?:to\s+(?:this\s+)?(?:message|sms|email|text))?)?\s+with|share|provide|give|send|forward|tell|read\s+out|enter|submit|disclose|log\s*in\s+(?:with|using)|sign\s+in\s+(?:with|using)|authenticate\s+(?:with|using))|"
     r"demanded(?:\s+(?:my|your|our|the))?|"
-    r"requires?(?:\s+your)?|"
+    r"(?:requires?|need)(?:\s+your)?|"
     r"reply(?:\s+(?:to\s+(?:this\s+)?(?:message|sms|email|text|alert|notice)|back|here))?\s+with|"
     r"respond(?:\s+(?:to\s+(?:this\s+)?(?:message|sms|email|text)|back|here))?\s+with|"
+    r"(?:by|upon|after|through|via)\s+(?:entering|re-?entering|sharing|providing|giving|sending|submitting|typing|confirming|disclosing|replying(?:\s+with)?|logging\s+in\s+(?:with|using)|signing\s+in\s+(?:with|using)|authenticating\s+(?:with|using))|"
+    r"(?:log\s*in|sign\s+in|authenticate)(?:\s+now)?\s+(?:with|using)|"
+    r"(?:share|send|enter|type|submit|confirm|verify|reply|forward|pass|provide|disclose)\s+(?:cheyandi|cheyyandi|cheyi|chey)|"
+    r"cheppandi|cheppu|ivvandi|ivvu|pampandi|pampinchandi|pampu|"
     r"provide|share|give|send(?:\s+(?:us|me|back))?|forward|tell(?:\s+me|\s+us)?|read\s+out|enter|submit|confirm|verify|update|type|disclose|re-?enter"
     r")"
 )
 
 _ACTIVE_CRED_REQUEST_RE = re.compile(
-    rf"\b{_REQUEST_VERB_PATTERN}\s+{_REQUEST_MODIFIERS}{_SENSITIVE_CORE_NO_GENERIC_DETAILS}(?:{_ITEM_LIST_SEP}{_REQUEST_MODIFIERS}{_SENSITIVE_CORE_NO_GENERIC_DETAILS})*",
+    rf"\b{_REQUEST_VERB_PATTERN}\s+(?:{_INTERVENING_OBJ_BRIDGE})?{_REQUEST_MODIFIERS}{_SENSITIVE_CORE_NO_GENERIC_DETAILS}(?:{_ITEM_LIST_SEP}{_REQUEST_MODIFIERS}{_SENSITIVE_CORE_NO_GENERIC_DETAILS})*",
+    re.IGNORECASE,
+)
+
+# SOV mixed-language (Telugu-English) credential harvesting: "<items> [fillers] <imperative/reported verb>"
+_SOV_REQUEST_VERBS = (
+    r"(?:"
+    r"(?:share|send|enter|type|submit|confirm|verify|reply|forward|pass|update|disclose|provide)\s+(?:cheyandi|cheyyandi|cheyi|chey|cheyamannaru)|"
+    r"cheppandi|cheppu|cheppamannaru|ivvandi|ivvu|pampandi|pampinchandi|pampu|pettandi|pettu|"
+    r"(?:ivvamani|pampamani|cheppamani|enter\s+cheyamani|share\s+cheyamani)\s+(?:adigaru|chepparu)"
+    r")"
+)
+_SOV_FILLER_TOKEN = (
+    r"(?:"
+    r"ventane|ventaney|ippude|ippudey|ipude|immediately|urgently|tvaraga|twaraga|thvaraga|dayachesi|please|"
+    r"verification\s+kosam|verify\s+cheyadaniki|kosam|koraku|"
+    r"link\s+lo|message\s+lo|sms\s+lo|whatsapp\s+lo|call\s+lo|chat\s+lo|form\s+lo|app\s+lo|portal\s+lo|reply\s+lo|"
+    r"ikkada|akkada|naaku|naku|maaku|maku|number|details|ni|nu|lo|ki|ku|tho"
+    r")"
+)
+_SOV_CRED_REQUEST_RE = re.compile(
+    rf"\b{_SENSITIVE_CORE_LIST}(?:\s+{_SOV_FILLER_TOKEN}){{0,6}}\s+{_SOV_REQUEST_VERBS}\b",
     re.IGNORECASE,
 )
 
@@ -114,6 +281,8 @@ _TRANSACTIONAL_BANK_RE = re.compile(
 
 _SUSPENSION_PATTERNS = (
     r"\b(?:account|card|sim|service)\s+(?:will\s+be\s+|has\s+been\s+|is\s+)?(?:suspended|blocked|frozen|deactivated|closed|terminated)\b",
+    r"\b(?:bank\s+account|account|card|sim|upi|mobile\s+number)\s+(?:block|suspend|freeze|close|deactivate)\s+(?:avutundi|avtundi|avthundi|ayipothundi|ayipotundi|aindi|ayindi|chestaru|chestamu|cheyabadindi)\b",
+    r"\b(?:card|account|sim)\s+freeze\s+(?:avutundi|avtundi|avthundi|ayipothundi|chestaru|chestamu)\b",
     r"\bpermanent\s+(?:account\s+)?closure\b",
     r"\baccount\s+closure\b",
     r"\bincomplete\s+kyc(?:\s+verification)?\b",
@@ -133,24 +302,402 @@ _URGENCY_PATTERNS = (
     r"\btoday\b",
     r"\btonight\b",
     r"\bwithin\s+\d+\s*(?:minutes?|mins?|hours?|hrs?)\b",
+    r"\b\d+\s*(?:nimishalalo|gantalalo|hours?\s+lo|mins?\s+lo)\b",
+    r"\b(?:ventane|ventaney|ippude|ippudey|ipude|tvaraga|twaraga|thvaraga|alasyam\s+cheyakunda)\b",
     r"\blast\s+(?:warning|chance)\b",
     r"\bfinal\s+warning\b",
 )
 
+_NEGATED_FEE_PREFIX_RE = re.compile(
+    r"(?:"
+    r"\b(?:no|zero|nil|without(?:\s+paying)?(?:\s+any)?|free\s+of|waived(?:\s+off)?|exempt(?:ed)?\s+from|"
+    r"never\s+(?:pay|paying|charge(?:s|d)?|ask(?:s|ed)?\s+for|require(?:s|d)?|demand(?:s|ed)?)|do\s+not\s+pay|don't\s+pay)\s*"
+    r"(?:(?:any|upfront|hidden|extra|additional|application|registration|exam(?:ination)?|tuition|course|training|internship|job)\s+)*$"
+    r")",
+    re.IGNORECASE,
+)
+
+_NEGATED_FEE_SUFFIX_RE = re.compile(
+    r"^\s*(?:"
+    r"(?:is|are|will)\s+(?:not\s+(?:required|needed|necessary|applicable|charged)|waived(?:\s+off)?)|"
+    r"not\s+(?:required|needed|necessary|applicable)|"
+    r"(?:(?:emi|em|asalu|assalu|kuda|kooda|okavela)\s+)*"
+    r"(?:ledu|levu|akkarledu|avasarledu|avasaram\s+ledu|"
+    r"(?:pay|transfer|send)\s+(?:cheyakandi|cheyyakandi|cheyoddu|cheyaddu)|"
+    r"ivvakandi|ivvoddu|pampakandi|pampoddu|kattakandi|kattoddu)"
+    r")\b",
+    re.IGNORECASE,
+)
+
 _PAYMENT_DEMAND_PATTERNS = (
-    r"\b(?:verification|processing|kyc|registration|certificate|training|onboarding|exam|portal|kit|security|activation|penalty|nominal|token)\s+(?:fee|deposit|charge|amount)s?\b",
-    r"\b(?:pay|transfer|send|deposit|remit)(?:\s+(?:an?\s+)?(?:amount|fee|sum|total)(?:\s+of)?)?\s+(?:rs\.?|inr|₹)\s*\d+(?:[.,]\d+)?",
-    r"\b(?:rs\.?|inr|₹)\s*\d+(?:[.,]\d+)?\s+(?:verification|processing|kyc|registration|penalty|deposit|fee|charge)\b",
+    r"\b(?:verification|processing|kyc|registration|certificate|training|onboarding|exam(?:ination)?|tuition|semester|hostel|mess|convocation|college|university|academic|library|lab(?:oratory)?|condonation|revaluation|portal|kit|security|activation|penalty|nominal|token|settlement|bail|clearance|application|internship|job|interview|placement|joining|hiring|shortlisting|assessment|background\s+check|slot\s+(?:booking|reservation)|seat\s+(?:booking|reservation)|document\s+verification|stipend\s+activation|course|workshop|bootcamp)\s+(?:fee|fees|deposit|charge|charges|amount|fund|funds|dues|challan)\b",
+    r"\b(?:escrow|safe\s+custody|verification|settlement|bail|clearance)\s+(?:account|amount|fund|transfer|deposit)s?\b",
+    r"\b(?:pay|transfer|send|deposit|remit|submit)(?:\s+(?:an?\s+)?(?:online\s+)?(?:amount|fee|fees|sum|total|dues|deposit)(?:\s+of)?)?\s+(?:rs\.?|inr|₹)\s*\d+(?:[.,]\d+)?",
+    r"\b(?:pay|submit|remit|deposit)\s+(?:the\s+|your\s+)?(?:fee|fees|dues)\b",
+    r"\b(?:transfer|deposit|send|wire|remit)\s+(?:rs\.?|inr|₹|money|funds?|amount|balance)\b[^.;!?\n]{0,45}?\b(?:escrow|safe\s+custody|rbi|cbi|ed|court|police|verification|clearance|settlement|bail)\b",
+    r"\b(?:fee|fees|deposit|charge|charges|dues)\s+(?:of|is|:)?\s*(?:rs\.?|inr|₹)\s*\d+(?:[.,]\d+)?",
+    r"\b(?:rs\.?|inr)\s*\d+(?:[.,]\d+)?\s+(?:application|internship|job|course|training|tuition|semester|exam(?:ination)?|registration|verification|processing|kyc|penalty|deposit|fee|fees|charge|charges|settlement|bail)\b|₹\s*\d+(?:[.,]\d+)?\s+(?:application|internship|job|course|training|tuition|semester|exam(?:ination)?|registration|verification|processing|kyc|penalty|deposit|fee|fees|charge|charges|settlement|bail)\b",
+    r"(?:\b(?:rs\.?|inr)|₹)\s*\d+(?:[.,]\d+)?[^.;!?\n]{0,60}?\b(?:pay\s+chey?andi|pay\s+cheyyandi|pampandi|pampinchandi|ivvandi|kattandi|kattali|deposit\s+cheyandi|transfer\s+cheyandi|send\s+cheyandi|gpay\s+cheyandi|phonepe\s+cheyandi)\b",
+    r"\b(?:registration|enrollment|slot|seat|offer|internship|job|interview|placement|joining|hiring|shortlisting|verification|processing|clearance)\s+(?:kosam|koraku)\s+(?:\b(?:rs\.?|inr)|₹)\s*\d+(?:[.,]\d+)?",
+    r"\b(?:fee|fees|deposit|amount|charges?|dues)\s+(?:pay\s+chey?andi|pay\s+cheyyandi|pampandi|ivvandi|kattandi|transfer\s+cheyandi)\b",
+    r"\b(?:escrow|safe\s+custody|verification|clearance|settlement|bail)\s+account\s+(?:ki|lo)\s+(?:pampandi|transfer\s+cheyandi|deposit\s+cheyandi)\b",
+)
+
+_ACADEMIC_OFFICIAL_ALLOWLIST = frozenset(
+    {
+        "iitb.ac.in",
+        "iitm.ac.in",
+        "iitd.ac.in",
+        "nitw.ac.in",
+        "jntuh.ac.in",
+        "osmania.ac.in",
+        "nptel.ac.in",
+        "swayam.gov.in",
+        "aicte-india.org",
+        "ugc.gov.in",
+        "nta.ac.in",
+        "kluniversity.in",
+    }
+)
+
+_INSTITUTIONAL_FEE_TERM_RE = re.compile(
+    r"\b(?:"
+    r"tuition|semester|examination|exam|supplementary(?:\s+exam)?|revaluation|"
+    r"condonation|hostel|mess|convocation|college|university|academic|library|"
+    r"lab(?:oratory)?|bus|transport|campus|proctored\s+exam"
+    r")\s+(?:fee|fees|dues|challan|payment|registration)\b",
+    re.IGNORECASE,
+)
+
+_INSTITUTIONAL_NOTICE_CONTEXT_RE = re.compile(
+    r"\b(?:"
+    r"examination\s+branch|controller\s+of\s+examinations|academic\s+(?:section|office|council|calendar)|"
+    r"accounts\s+(?:section|office)|finance\s+office|registrar(?:'s\s+office)?|dean\s+(?:academics|students)|"
+    r"university\s+(?:portal|student\s+portal)|student\s+(?:portal|erp|roll\s+number)|college\s+(?:portal|notice|office)|"
+    r"erp\s+portal|hall\s+ticket|roll\s+no\.?|roll\s+number|ht\s*no\.?|challan|"
+    r"b\.?\s*tech|m\.?\s*tech|b\.?\s*e\.?|m\.?\s*e\.?|m\.?\s*b\.?\s*a|m\.?\s*c\.?\s*a|b\.?\s*sc|b\.?\s*com|"
+    r"autonomous\s+institute|affiliated\s+to|university|college|institute\s+of\s+technology"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_JOB_RECRUITMENT_FEE_RE = re.compile(
+    r"\b(?:"
+    r"(?:internship|job|interview|placement|joining|hiring|shortlisting|assessment|onboarding|"
+    r"slot\s+(?:booking|reservation)|seat\s+(?:booking|reservation)|offer\s+letter|appointment\s+letter|"
+    r"background\s+check|stipend\s+activation|laptop(?:\s+security)?)\s+(?:fee|fees|deposit|charge|charges|amount)"
+    r"|application\s+(?:fee|fees|charge|charges)"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_JOB_RECRUITMENT_CONTEXT_RE = re.compile(
+    r"\b(?:"
+    r"internship|intern\s+role|job\s+(?:offer|opening|role|application|interview|vachindi|confirm|kosam|registration|apply|slot)|"
+    r"(?:job|internship|candidate)[^.;!?\n]{0,28}\b(?:shortlist(?:ed)?|selected|confirm|offer\s+letter)|"
+    r"hiring|shortlisted|selected\s+for|offer\s+letter|appointment\s+letter|"
+    r"stipend|salary|ctc|placement\s+(?:drive|offer|cell)|recruiter|hr\s+(?:team|manager|round)|"
+    r"work\s+from\s+home|part-?time\s+job|remote\s+(?:job|role|internship)"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_COURSE_TRAINING_FEE_RE = re.compile(
+    r"\b(?:"
+    r"(?:course|training|certificate|certification|bootcamp|workshop|masterclass|server\s+activation|"
+    r"documentation|handling)(?:\s+(?:registration|release|issuance|processing))?\s+(?:fee|fees|charge|charges|deposit|amount)"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_COURSE_TRAINING_CONTEXT_RE = re.compile(
+    r"\b(?:"
+    r"course|training\s+program|certification|certificate|bootcamp|workshop|crash\s+course|masterclass"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_COURSE_TRAP_RED_FLAG_RE = re.compile(
+    r"\b(?:"
+    r"assured\s+(?:internship|job|placement)|100%\s+(?:placement|job)\s+guarantee|job\s+guarantee|"
+    r"(?:job|placement|internship)\s+(?:guarantee|confirm|istam|istamu|isthamu)|"
+    r"free\s+(?:ga\s+)?(?:course|internship|certification|certificate)|"
+    r"first[- ]come[- ]first[- ]serv(?:e|ed)|limited\s+(?:seats|slots)|seats\s+filling|"
+    r"last\s+call|confirm\s+(?:your\s+)?(?:slot|seat|certificate)|"
+    r"whatsapp|telegram|dm\s+(?:us|me|now)"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_INFORMAL_PAYMENT_CHANNEL_RE = re.compile(
+    r"(?:"
+    r"\b(?:personal\s+upi|send\s+(?:(?:money|rs\.?|inr|₹|\d+|fees?|amount)[^.;!?\n]{0,20})?(?:via|to|on)\s+(?:whatsapp|telegram|gpay|phonepe|paytm|upi)|"
+    r"pay\s+(?:(?:rs\.?|inr|₹|\d+|fees?|amount)[^.;!?\n]{0,20})?(?:to|via|on)\s+(?:this\s+)?(?:whatsapp|telegram|personal\s+number|qr\s*(?:code)?|gpay|phonepe|paytm)|"
+    r"(?:personal\s+)?(?:gpay|phonepe|paytm|upi(?:\s+id)?|whatsapp|telegram)\s+(?:lo|dwara|ki)\s+(?:pay\s+chey?andi|payment\s+pampandi|pampandi|send\s+cheyandi|ivvandi|screenshot\s+pampandi)|"
+    r"share\s+payment\s+screenshot(?:\s+(?:on|in)\s+(?:whatsapp|telegram))?)\b|"
+    r"[a-z0-9._-]{2,}@(?:okaxis|okicici|okhdfcbank|oksbi|ybl|paytm|ibl|axl|upi)\b"
+    r")",
+    re.IGNORECASE,
+)
+
+_COERCIVE_URGENCY_WORDS = frozenset(
+    {
+        "immediately",
+        "urgently",
+        "urgent",
+        "right now",
+        "right away",
+        "last warning",
+        "last chance",
+        "final warning",
+        "verify your account",
+        "verify your account immediately",
+        "using the link below",
+        "ventane",
+        "ventaney",
+        "ippude",
+        "ippudey",
+        "ipude",
+        "tvaraga",
+        "twaraga",
+        "thvaraga",
+        "alasyam cheyakunda",
+    }
 )
 
 _OTHER_COERCION_PATTERNS: List[Tuple[str, str]] = [
     (r"\b(?:qr\s*code|scan\s+(?:this\s+)?qr|collect\s+request|approve\s+(?:the\s+)?collect)\b", "qr_collect"),
     (r"\b(?:anydesk|teamviewer|quicksupport|rustdesk)\b", "remote_access"),
-    (r"\b(?:whatsapp\s+group|telegram\s+group|add\s+\d+(?:\s*-\s*\d+)?\s+friends|without\s+interview)\b", "group_or_no_interview"),
+    (r"\b(?:whatsapp\s+group|telegram\s+group|(?:whatsapp|telegram)\s+lo\s+(?:join\s+avvandi|add\s+cheyandi)|add\s+\d+(?:\s*-\s*\d+)?\s+friends|invite\s+\d+(?:\s*-\s*\d+)?\s+friends|without\s+interview)\b", "group_or_no_interview"),
     (r"\.apk\b", "apk_file"),
     (r"\b(?:cashback|lottery|reward\s+won|prize)\b", "reward_bait"),
-    (r"\bdigital\s+arrest\b|\bnon-bailable\s+warrant\b", "extortion"),
+    (
+        r"\b(?:congratulations|congrats|you(?:'ve|\s+have)?\s+won|selected\s+(?:for|as)|claim(?:\s+your|\s+now|\s+here)?|unlock(?:\s+your|\s+now|\s+here)?|collect\s+(?:now|here|your\s+(?:prize|reward|cashback|winnings))|spin\s+(?:and|&|to)|scratch\s+(?:and|&|to))"
+        r"[^.;!?\n]{0,55}?\b(?:gift\s*(?:cards?|box(?:es)?|hampers?|vouchers?)|shopping\s*vouchers?|hampers?|vouchers?|coupons?|lucky\s+draws?|(?:festival|festive|diwali|christmas|new\s+year|sankranti|pongal|holi)\s+(?:gifts?|rewards?|prizes?))\b",
+        "reward_bait",
+    ),
+    (
+        r"\bfree\s+(?:(?:rs\.?|inr|₹)\s*\d+(?:[.,]\d+)?\s+)?(?:gift\s*(?:cards?|box(?:es)?|hampers?|vouchers?)|shopping\s*vouchers?|vouchers?|coupons?|hampers?|lucky\s+draws?)\b",
+        "reward_bait",
+    ),
+    (
+        r"\b(?:gift\s*(?:cards?|box(?:es)?|hampers?|vouchers?)|shopping\s*vouchers?|hampers?|vouchers?|coupons?|lucky\s+draws?|(?:festival|festive|diwali|christmas|new\s+year|sankranti|pongal|holi)\s+(?:gifts?|rewards?|prizes?))"
+        r"[^.;!?\n]{0,45}?\b(?:won|winner|claim(?:\s+now|\s+here|\s+your)?|unlock(?:\s+now|\s+here)?|collect\s+now|worth\s+(?:rs\.?|inr|₹)\s*\d+|(?:processing|handling|delivery|shipping)\s+fees?)\b",
+        "reward_bait",
+    ),
+    (
+        r"\b(?:lucky\s+draws?|spin\s+(?:the\s+)?wheel|scratch\s+(?:and|&)\s+win|scratch\s+cards?)\b"
+        r"[^.;!?\n]{0,40}?\b(?:winner|won|claim|free|prize|gift|voucher|coupon|hamper|bonus)\b",
+        "reward_bait",
+    ),
+    (
+        r"\b(?:(?:payment|fee|fees|amount|money|deposit|charges?)\s+(?:chey?akapot(?:e|he)|kattakapot(?:e|he)|ivvakapot(?:e|he)|pampakapot(?:e|he)|pay\s+chey?akapot(?:e|he))|"
+        r"(?:if|unless)\s+(?:you\s+)?(?:do\s+not|don't|fail\s+to)\s+(?:pay|transfer|send|deposit)(?:\s+(?:the\s+)?(?:fee|fees|amount|payment))?)"
+        r"[^.;!?\n]{0,35}?\b(?:offer|seat|slot|selection|internship|job|admission)\s+(?:will\s+be\s+)?(?:cancel(?:led|ed)?(?:\s+(?:avutundi|avtundi|avthundi|ayipotundi|ayipothundi|chestaru|chestamu))?|revoked|forfeited)\b",
+        "offer_cancellation",
+    ),
+    (
+        r"\bdigital\s+arrest\b|\b(?:non[- ]bailable|arrest)\s+warrant\b|\barrest\s+(?:avutundi|avtundi|chestaru|chestamu|cheyabadutundi)\b|"
+        r"\b(?:money\s+laundering|pmla\s+case|fema\s+violation|narcotics\s+parcel|illegal\s+parcel|drugs\s+parcel|hawala)\b|"
+        r"\b(?:stay\s+on\s+(?:skype|zoom|whatsapp\s+)?video\s*call|video\s*call\s+(?:lo\s+undandi|cut\s+chey?akandi)|do\s+not\s+disconnect|under\s+(?:virtual|digital)\s+(?:custody|surveillance)|keep\s+camera\s+on|do\s+not\s+inform\s+(?:anyone|family)|(?:family|evariki)\s+ki\s+cheppakandi)\b|"
+        r"\bfir\s+(?:has\s+been\s+)?(?:filed|registered)\b|\bseize\s+your\s+(?:bank\s+)?accounts?\b",
+        "extortion",
+    ),
 ]
+
+_AUTHORITY_IMPERSONATION_PATTERNS: List[Tuple[str, str]] = [
+    (r"\bcbi\b|\bcentral\s+bureau\s+of\s+investigation\b", "CBI"),
+    (r"\benforcement\s+directorate\b|\b(?:ed|pmla)\s+(?:case|notice|summons|officer|investigation|department|raids?)\b", "ED / Enforcement Directorate"),
+    (r"\b(?:mumbai|delhi|hyderabad|bengaluru|cyber|crime\s+branch|local|state)\s+police\b|\bcyber\s*crime(?:\s+cell|\s+police)?\b|\bcyber\s*cell\b|\bpolice\s+(?:station|officer|inspector|commissioner|notice|department|case|warrant|arrest|adhikarulu|nundi|vallu)\b", "Police / Cyber Crime"),
+    (r"\bsupreme\s+court\b|\bhigh\s+court\b|\bmagistrate\s+court\b|\bjudicial\s+custody\b", "Court / Judiciary"),
+    (r"\bcustoms\s+(?:department|officer|clearance|parcel|seizure|duty)\b|\bnarcotics(?:\s+control\s+bureau)?\b|\bncb\b", "Customs / NCB"),
+    (r"\btrai\b", "TRAI"),
+    (r"\brbi\b|\breserve\s+bank\b", "RBI"),
+    (r"\bincome\s+tax\b", "Income Tax"),
+]
+
+_DIGITAL_ARREST_AWARENESS_RE = re.compile(
+    r"(?:"
+    # Defensive agency disclaimers ("Police / CBI / ED / Courts never conduct Digital Arrest...")
+    r"\b(?:police|cbi|ed|enforcement\s+directorate|trai|rbi|customs|courts?|supreme\s+court|govt|government|authorities|law\s+enforcement|officers?|agencies)\b[^.;!?\n]{0,50}?"
+    r"\b(?:never|do\s+not|does\s+not|will\s+never|don't|cannot)\b[^.;!?\n]{0,75}?"
+    r"\b(?:conduct|do|place|issue|demand|ask|arrest|interrogate|require|freeze|use)\b[^.;!?\n]{0,80}?"
+    r"\b(?:digital\s+arrests?|video\s+calls?|skype|whatsapp|escrow|verification\s+transfer|online\s+custody|warrants?|money|fees?)\b|"
+    # Teluglish defensive agency disclaimers ("Police, CBI leda adhikarulu video call lo digital arrest cheyaru...")
+    r"\b(?:police|cbi|ed|enforcement\s+directorate|trai|rbi|customs|courts?|bank|adhikarulu|officers?|officials?|vallu)\b[^.;!?\n]{0,80}?"
+    r"\b(?:digital\s+arrests?|video\s+calls?|skype|escrow|arrest\s+warrants?|warrants?|money|fees?)\b[^.;!?\n]{0,35}?"
+    r"\b(?:cheyaru|cheyyaru|pettaru|adagaru|adugaru|chepparu|kottaru)\b|"
+    # Explicit warning / fraudster education around digital arrest & escrow
+    r"\b(?:never|do\s+not|don't|avoid|beware\s+of|scammers?|fraudsters?|criminals?|cyber\s*criminals?)\b[^.;!?\n]{0,95}?"
+    r"\b(?:digital\s+arrests?|fake\s+(?:arrest\s+|non[- ]bailable\s+)?warrants?|escrow\s+accounts?|impersonating\s+(?:police|cbi|ed|customs|trai|judges?|officers?)|money\s+laundering\s+(?:threats?|scams?)|stay\s+on\s+video\s+call)\b|"
+    r"(?:\b(?:jagratta|nakili|fake|scammers?|mosagallu)\b[^.;!?\n]{0,45}?)?"
+    r"\b(?:digital\s+arrests?|fake\s+warrants?|escrow\s+accounts?)\b[^.;!?\n]{0,35}?"
+    r"\b(?:namakandi|nammakandi|bhayapadakandi|cheyakandi|cheyyakandi|pampakandi)\b|"
+    # Genuine news / advisory / awareness journalism
+    r"\b(?:news\s+(?:report|update|bulletin|story|article)|press\s+release|public\s+advisory|official\s+advisory|"
+    r"cyber\s+safety\s+(?:alert|awareness|guide|tip)|awareness\s+(?:campaign|drive|message|session)|"
+    r"(?:police|authorities|cyber\s*cell|cbi|rbi|govt|government)\s+(?:warned|advised|cautioned|busted|arrested|booked|issued\s+an?\s+advisory)|"
+    r"citizens?\s+(?:warned|advised)|victims?\s+(?:lost|duped|targeted|cheated|rescued)|"
+    r"rising\s+(?:cases|incidents)\s+of|how\s+(?:digital\s+arrest|authority\s+impersonation)\s+scams?\s+work|"
+    r"what\s+is\s+(?:a\s+)?digital\s+arrest|racket\s+busted|gang\s+(?:arrested|busted)|"
+    r"(?:racket|gang|mosagallanu)\s+(?:arrest\s+chesaru|pattukunnaru))\b"
+    r")",
+    re.IGNORECASE,
+)
+
+_DIRECT_COERCION_TARGET_RE = re.compile(
+    r"\b(?:"
+    r"(?:your|mee|mi)\s+(?:aadhaar|pan|mobile\s+number|parcel|bank\s+account|account\s+(?:will\s+be|is)|name\s+is|peru|funds?|dabbu)|"
+    r"against\s+you|arrest\s+you|stay\s+on\s+(?:skype|zoom|whatsapp\s+)?video\s*call|video\s*call\s+lo\s+undandi|(?:call\s+)?cut\s+chey?akandi|do\s+not\s+disconnect|"
+    r"(?:pay|transfer|deposit|send)\s+(?:rs\.?|inr|₹|\d+|the\s+(?:amount|verification|settlement|bail|money))|"
+    r"(?:rs\.?|inr|₹)\s*\d+[^.;!?\n]{0,28}?(?:pampandi|pay\s+chey?andi|kattandi|ivvandi)|"
+    r"(?:share|enter|reply\s+with|provide)\s+(?:your\s+)?(?:otp|upi\s*pin|pin|password|cvv|credentials?)|"
+    r"(?:otp|upi\s*pin|pin|password|cvv|bank\s+details)[^.;!?\n]{0,28}?(?:cheppandi|pampandi|ivvandi|enter\s+cheyandi|share\s+cheyandi)"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_PAYMENT_SCAM_AWARENESS_RE = re.compile(
+    r"(?:"
+    r"\b(?:fake\s+(?:internship|job|recruitment|hr|placement|course|festival|diwali|christmas|new\s+year|sankranti|gift|bonus)\s+)?(?:scammers?|fraudsters?|con\s*artists?|imposters?|cyber\s*criminals?|mosagallu)\b"
+    r"[^.;!?\n]{0,55}?"
+    r"\b(?:(?:may|might|often|usually|sometimes|can|typically|commonly)\s+)?"
+    r"(?:ask(?:ing)?|demand(?:ing)?|tell(?:ing)?|force|forcing|trick(?:ing)?|lure|luring|urge|urging|circulate|send(?:ing)?)"
+    r"(?:\s+(?:students?|candidates?|applicants?|job\s*seekers?|employees?|freshers?|graduates?|people|citizens?|users?|victims?))?"
+    r"(?:\s+(?:to|for|into|fake))?\s+"
+    r"(?:pay(?:ing)?|send(?:ing)?|transfer(?:ring)?|deposit(?:ing)?|pay\s+for|upfront|registration|processing|internship|job|training|security|application|gift|voucher|coupon|bonus|lottery|reward|rs\.?|inr|₹)"
+    r"|\bbeware\s+of\s+(?:fake\s+)?(?:internship|job|recruitment|placement|course|festival|diwali|christmas|new\s+year|sankranti|gift|bonus|hr|upi)[^.;!?\n]{0,55}?(?:scams?|fraudsters?|scammers?|fees?|gifts?|rewards?|bonuses?|upi|demands?)"
+    r")",
+    re.IGNORECASE,
+)
+
+_DIRECT_PAYMENT_CLAUSE_BLOCK_RE = re.compile(
+    r"(?:"
+    r"[a-z0-9._-]{2,}@(?:okaxis|okicici|okhdfcbank|oksbi|ybl|paytm|ibl|axl|upi)\b|"
+    r"\b(?:urgent(?:ly)?|immediately|right\s+now|right\s+away|today|tonight|ventane|ventaney|ippude|last\s+(?:chance|warning)|within\s+\d+\s*(?:mins?|minutes?|hours?|hrs?))\b|"
+    r"\b(?:your|mee|mi)\s+(?:offer|seat|slot|internship|job|account|application|card)\b|"
+    r"\b(?:so|therefore|hence|but|however|instead|kindly|please)\s+(?:pay|send|transfer|deposit|click|tap|reply)\b|"
+    r"\b(?:pay\s+chey?andi|pampandi|ivvandi|kattandi|cheppandi|share\s+your|reply\s+with)\b"
+    r")",
+    re.IGNORECASE,
+)
+
+_PROTECTIVE_FEE_PROHIBITION_RE = re.compile(
+    r"\b(?:"
+    r"(?:never(?:\s+ever)?|do\s+not|don't|must\s+not|should\s+not)\s+"
+    r"(?:pay|send|transfer|deposit|remit)\s+"
+    r"(?:such|these|those|any|upfront|registration|processing|application|internship|job|training|security|booking|hidden|extra)?\s*"
+    r"(?:fees?|charges?|deposits?|money|amounts?|payments?)"
+    r"|avoid\s+(?:paying\s+|sending\s+|transferring\s+)?"
+    r"(?:such|these|those|any|upfront|registration|processing|application|internship|job|training|security)?\s*"
+    r"(?:fees?|charges?|deposits?|payments?)"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_ACADEMIC_ANNOUNCEMENT_ANCHOR_RE = re.compile(
+    r"\b(?:"
+    r"college|campus|university|institute(?:\s+of\s+technology)?|"
+    r"academic\s+(?:office|calendar|cell|section)|department|dept\.?|"
+    r"placement\s+(?:cell|office)|training\s+(?:&|and)\s+placement|"
+    r"t\s*&\s*p(?:\s+cell)?|tpo|seminar\s+hall|auditorium|notice\s+board|"
+    r"dean(?:'s)?\s+office|registrar(?:'s)?\s+office|faculty\s+coordinator"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_INTERNSHIP_PLACEMENT_NOTICE_RE = re.compile(
+    r"\b(?:"
+    r"internships?|interns?|placement|orientation|campus\s+drive|"
+    r"selection|selected|shortlist(?:ed)?|joining\s+schedule|"
+    r"document\s+verification|briefing|schedule|timetable"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_INSTITUTIONAL_ANNOUNCEMENT_DISQUALIFIER_RE = re.compile(
+    r"(?:"
+    r"[a-z0-9._-]{2,}@(?:okaxis|okicici|okhdfcbank|oksbi|ybl|paytm|ibl|axl|upi|gmail\.com|yahoo\.com|hotmail\.com|outlook\.com)\b|"
+    r"\b(?:whatsapp|telegram|wa\.me|chat\.whatsapp|t\.me|dm\s+(?:us|me|now)|"
+    r"add\s+\d+(?:\s*-\s*\d+)?\s+friends|invite\s+\d+(?:\s*-\s*\d+)?\s+friends|"
+    r"stipend|salary|ctc|per\s+month|p\.m\.|lpa|lacs?|lakhs?|compensation|bonus|package|"
+    r"without\s+interview|no\s+interview|guaranteed?\s+(?:job|internship|placement)|"
+    r"100%\s+(?:placement|job|guarantee)|assured\s+(?:job|internship|placement)|"
+    r"direct\s+(?:selection|offer|joining)|limited\s+(?:seats|slots)|seats\s+filling|"
+    r"first[- ]come[- ]first|last\s+(?:chance|call)|"
+    r"pay(?:ment|ing)?|fees?|deposits?|charges?|amount|rs\.?|inr|₹|\$\s*\d+|cash|earn\b|"
+    r"personal\s+(?:upi|number|mobile|phone|account|whatsapp|contact)|"
+    r"urgent(?:ly)?|immediately|right\s+now|right\s+away|ventane|ventaney|ippude|"
+    r"otp|upi\s*pin|mpin|cvv|password|passcode|qr\s*code|scan\s+(?:this\s+)?qr|"
+    r"suspended|blocked|frozen|cancel(?:led|ed)?|anydesk|teamviewer|quicksupport|\.apk)\b"
+    r")",
+    re.IGNORECASE,
+)
+
+_BENIGN_FESTIVAL_PHRASE_EXCLUSION_RE = re.compile(
+    r"\b(?:"
+    r"reward\s+points?|(?:gift|coupon|voucher|festival\s+gift)\s+(?:policy|policies|rules?|terms?|guidelines?|handbook)|"
+    r"secret\s+santa|gift\s+exchange|from\s+(?:our|the)\s+vendor"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_FESTIVAL_OR_BONUS_LINK_CTX_RE = re.compile(
+    r"\b(?:"
+    r"diwali|deepavali|christmas|new\s+year|sankranti|pongal|holi|festive|festival|"
+    r"gift\s*(?:cards?|box(?:es)?|hampers?|vouchers?)|shopping\s*vouchers?|vouchers?|coupons?|"
+    r"annual\s+(?:diwali\s+|festival\s+|performance\s+)?bonus|payroll\s+bonus|employee\s+bonus|hr\s+bonus|bonus\s+(?:schedule|details|portal|update|announcement)"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_BENIGN_FESTIVAL_HR_CONTEXT_RE = re.compile(
+    r"(?:"
+    r"\b(?:happy|joyful|prosperous|blessed|merry|warm\s+(?:wishes|greetings)|wishing\s+(?:you|everyone|all))"
+    r"[^.;!?\n]{0,45}?\b(?:diwali|deepavali|christmas|new\s+year|sankranti|makar\s+sankranti|pongal|holi|eid|dussehra|navratri|onam|ugadi|festive|festival)\b|"
+    r"\b(?:diwali|deepavali|christmas|new\s+year|sankranti|pongal|holi|eid|dussehra|navratri|onam|ugadi)\s+(?:greetings|wishes|celebrations?)\b|"
+    r"\b(?:hr\s+(?:update|team|notice|policy|payroll)|employees?|payroll|salary|eligible\s+employees?)"
+    r"[^.;!?\n]{0,60}?\b(?:annual\s+(?:diwali\s+|festival\s+|performance\s+)?bonus|diwali\s+bonus|festival\s+bonus|bonus\s+(?:has\s+been\s+)?(?:approved|credited)|will\s+(?:be\s+credited|reflect))\b|"
+    r"\b(?:employees?|office|team|cafeteria|auditorium|secret\s+santa|vendor)"
+    r"[^.;!?\n]{0,55}?\b(?:celebration|gift\s+exchange|gift\s+hampers?|secret\s+santa|lunch\s+celebration)\b|"
+    r"\bgift\s+hampers?\s+from\s+(?:our|the|a)\s+vendor\b|"
+    r"\b(?:reward\s+points?\s+(?:balance|policy|rules?|terms?)|"
+    r"(?:gift|coupon|voucher|festival\s+gift)\s+(?:policy|policies|rules?|terms|guidelines?|handbook|eligibility)|"
+    r"(?:apply|use)\s+coupon(?:\s+code)?\s+[a-z0-9_-]{3,20}\b|"
+    r"coupon\s+code\s+[a-z0-9_-]{3,20}\b)"
+    r")",
+    re.IGNORECASE,
+)
+
+_FESTIVAL_HR_DISQUALIFIER_RE = re.compile(
+    r"(?:"
+    r"[a-z0-9._-]{2,}@(?:okaxis|okicici|okhdfcbank|oksbi|ybl|paytm|ibl|axl|upi|gmail\.com|yahoo\.com|hotmail\.com|outlook\.com)\b|"
+    r"\b(?:click\s+(?:the\s+)?link|open\s+(?:the\s+)?link|tap\s+(?:the\s+)?link|"
+    r"claim\s+(?:now|here|your)|won|winner|congratulations|congrats|lucky\s+draw|unlock\s+your|spin|scratch|"
+    r"verify\s+(?:your\s+)?(?:account|identity|bonus|details|employee)|confirm\s+(?:your\s+)?(?:bonus|details|account)|"
+    r"login\s+(?:with|here|now)|sign\s+in\s+(?:with|here|now)|authenticate\s+(?:with|here|now)|"
+    r"reply\s+with|send\s+(?:your|otp|pin)|enter\s+(?:your|otp|pin)|"
+    r"whatsapp|telegram|wa\.me|t\.me|dm\s+(?:us|me|now)|"
+    r"limited\s+(?:time|slots)|expires?\s+(?:today|soon)|hurry|act\s+now|"
+    r"pay(?:ment|ing)?|fees?|deposits?|charges?|upi\s*pin|mpin|cvv|otp|password|passcode|qr\s*code|scan\s+(?:this\s+)?qr|"
+    r"personal\s+(?:upi|number|mobile|phone|account|whatsapp|contact)|"
+    r"urgent(?:ly)?|immediately|right\s+now|right\s+away|ventane|ippude|"
+    r"suspended|blocked|frozen|cancel(?:led|ed)?|anydesk|teamviewer|quicksupport|\.apk)\b"
+    r")",
+    re.IGNORECASE,
+)
+
+_FINANCIAL_BRAND_LABELS = frozenset(
+    {
+        "SBI / YONO",
+        "HDFC Bank",
+        "ICICI Bank",
+        "Axis Bank",
+        "PNB",
+        "Kotak Bank",
+        "RBI",
+    }
+)
 
 _BRAND_MENTION_PATTERNS: List[Tuple[str, str]] = [
     (r"\bsbi\b|\bstate\s+bank\b|\byono\b", "SBI / YONO"),
@@ -161,11 +708,24 @@ _BRAND_MENTION_PATTERNS: List[Tuple[str, str]] = [
     (r"\bkotak\b", "Kotak Bank"),
     (r"\brbi\b", "RBI"),
     (r"\btrai\b", "TRAI"),
-    (r"\bcbi\b", "CBI"),
+    (r"\bcbi\b|\bcentral\s+bureau\s+of\s+investigation\b", "CBI"),
+    (r"\benforcement\s+directorate\b|\b(?:ed|pmla)\s+(?:case|notice|summons|officer|investigation|department)\b", "ED / Enforcement Directorate"),
+    (r"\b(?:mumbai|delhi|hyderabad|bengaluru|cyber|crime\s+branch|local|state)\s+police\b|\bcyber\s*crime(?:\s+cell|\s+police)?\b|\bcyber\s*cell\b|\bpolice\s+(?:station|officer|inspector|commissioner|notice|case|warrant|arrest|adhikarulu|nundi|vallu)\b", "Police / Cyber Crime"),
+    (r"\bsupreme\s+court\b|\bhigh\s+court\b|\bmagistrate\s+court\b", "Court / Judiciary"),
+    (r"\bcustoms\s+(?:department|officer|clearance|parcel|seizure|duty)\b|\bnarcotics(?:\s+control\s+bureau)?\b|\bncb\b", "Customs / NCB"),
     (r"\bepfo\b", "EPFO"),
     (r"\bindia\s*post\b", "IndiaPost"),
     (r"\buidai\b|\baadhaar\b", "UIDAI / Aadhaar"),
     (r"\bincome\s+tax\b", "Income Tax"),
+    (r"\bflipkart\b", "Flipkart"),
+    (r"\btcs\b|\btata\s+consultancy(?:\s+services)?\b", "TCS"),
+    (r"\bwipro\b", "Wipro"),
+    (r"\binfosys\b", "Infosys"),
+    (r"\bmyntra\b", "Myntra"),
+    (r"\bnykaa\b", "Nykaa"),
+    (r"\bmeesho\b", "Meesho"),
+    (r"\bzomato\b", "Zomato"),
+    (r"\bswiggy\b", "Swiggy"),
 ]
 
 _SHARED_URL_ENGINE = UrlEntropyEngine(whois_timeout_sec=0.8, enable_whois=True)
@@ -199,12 +759,23 @@ def normalize_matter_payload(text: str, extra_url: str = "") -> str:
 def _normalize_label(raw: Any) -> int:
     if isinstance(raw, bool):
         return 1 if raw else 0
-    if isinstance(raw, (int, float)):
-        return 1 if int(raw) == 1 else 0
-    s = str(raw or "").strip().lower()
-    if s in {"1", "scam", "scam_trap", "trap", "fake", "phishing", "malicious"}:
-        return 1
-    return 0
+    if isinstance(raw, int):
+        if raw in (0, 1):
+            return int(raw)
+        raise ValueError(f"Invalid numeric training label: {raw!r}. Only 0 or 1 is allowed.")
+    if isinstance(raw, float):
+        if raw in (0.0, 1.0):
+            return int(raw)
+        raise ValueError(f"Invalid float training label: {raw!r}. Only 0 or 1 is allowed.")
+    if isinstance(raw, str):
+        s = raw.strip().lower()
+        if s in {"1", "scam", "scam_trap", "trap", "fake", "phishing", "malicious", "critical scam", "critical_scam"}:
+            return 1
+        if s in {"0", "safe", "benign", "legit", "legitimate", "official", "safe_official_resource"}:
+            return 0
+    raise ValueError(
+        f"Unsupported URL/matter training label: {raw!r}. Expected 0, 1, SAFE, or SCAM."
+    )
 
 
 def _verdict_from_probability(prob: float) -> str:
@@ -491,38 +1062,49 @@ def train_and_save_url_matter_model() -> Dict[str, Any]:
         "recent_trained_samples": recent_trained_samples,
     }
 
-    MODEL_DIR.mkdir(parents=True, exist_ok=True)
-    artifact = {
-        "pipeline": pipeline,
-        "scam_trap_labels": scam_trap_labels,
-        "scam_archetype_matrix": scam_archetype_matrix,
-        "metrics": metrics,
-    }
-    tmp_model = MODEL_PATH.with_name(f"{MODEL_PATH.name}.{os.getpid()}.tmp")
-    tmp_metrics = METRICS_PATH.with_name(f"{METRICS_PATH.name}.{os.getpid()}.tmp")
-    joblib.dump(artifact, tmp_model)
+    with _TRAINING_LOCK:
+        MODEL_DIR.mkdir(parents=True, exist_ok=True)
+        artifact = {
+            "pipeline": pipeline,
+            "scam_trap_labels": scam_trap_labels,
+            "scam_archetype_matrix": scam_archetype_matrix,
+            "metrics": metrics,
+        }
+        tid = threading.get_ident()
+        tmp_model = MODEL_PATH.with_name(f".{MODEL_PATH.name}.{os.getpid()}.{tid}.tmp")
+        tmp_metrics = METRICS_PATH.with_name(f".{METRICS_PATH.name}.{os.getpid()}.{tid}.tmp")
+        bak_model = MODEL_PATH.with_name(f"{MODEL_PATH.name}.bak")
+        bak_metrics = METRICS_PATH.with_name(f"{METRICS_PATH.name}.bak")
 
-    def _safe_replace(src: Path, dst: Path) -> None:
-        last_exc: Optional[Exception] = None
-        for attempt in range(5):
-            try:
-                os.replace(src, dst)
-                return
-            except PermissionError as exc:
-                last_exc = exc
-                time.sleep(0.05 * (attempt + 1))
         try:
-            shutil.copy2(src, dst)
-            src.unlink(missing_ok=True)
-        except Exception:
-            if last_exc:
-                raise last_exc
-            raise
+            joblib.dump(artifact, tmp_model)
+            with tmp_metrics.open("w", encoding="utf-8") as f:
+                json.dump(metrics, f, indent=2)
+                f.flush()
+                try:
+                    os.fsync(f.fileno())
+                except OSError:
+                    pass
 
-    _safe_replace(tmp_model, MODEL_PATH)
-    with tmp_metrics.open("w", encoding="utf-8") as f:
-        json.dump(metrics, f, indent=2)
-    _safe_replace(tmp_metrics, METRICS_PATH)
+            _validate_url_matter_candidate(tmp_model, tmp_metrics, heldout_metrics)
+
+            if MODEL_PATH.exists():
+                shutil.copy2(MODEL_PATH, bak_model)
+            if METRICS_PATH.exists():
+                shutil.copy2(METRICS_PATH, bak_metrics)
+
+            try:
+                _safe_replace(tmp_model, MODEL_PATH)
+                _safe_replace(tmp_metrics, METRICS_PATH)
+            except Exception:
+                if bak_model.exists():
+                    shutil.copy2(bak_model, MODEL_PATH)
+                if bak_metrics.exists():
+                    shutil.copy2(bak_metrics, METRICS_PATH)
+                raise
+        finally:
+            tmp_model.unlink(missing_ok=True)
+            tmp_metrics.unlink(missing_ok=True)
 
     return metrics
 
@@ -535,6 +1117,54 @@ def _find_exact_matches(text: str, patterns: Tuple[str, ...]) -> List[str]:
             s = " ".join(m.group(0).split()).strip()
             s_low = s.lower()
             # Skip shorter redundant substrings if a richer phrase already contains them
+            if s and s_low not in seen and not any(s_low in prev.lower() for prev in found):
+                seen.add(s_low)
+                found.append(s)
+    return found
+
+
+def _find_payment_demands(text: str) -> List[str]:
+    """Finds payment/fee demands while excluding negated zero/free-of-cost mentions."""
+    found: List[str] = []
+    seen = set()
+    for pat in _PAYMENT_DEMAND_PATTERNS:
+        for m in re.finditer(pat, text, flags=re.IGNORECASE):
+            prefix = text[max(0, m.start() - 42):m.start()]
+            suffix = text[m.end():min(len(text), m.end() + 34)]
+            clause_prefix = re.split(r"[.;!?\n]", text[:m.start()])[-1]
+            is_clause_negated = bool(
+                re.search(
+                    r"\b(?:no|neither|without(?:\s+any)?)\b[^.;!?\n]{0,80}\b(?:or|nor|,)\s*$",
+                    clause_prefix,
+                    flags=re.IGNORECASE,
+                )
+            )
+            if _NEGATED_FEE_PREFIX_RE.search(prefix) or _NEGATED_FEE_SUFFIX_RE.search(suffix) or is_clause_negated:
+                continue
+            s = " ".join(m.group(0).split()).strip()
+            s_low = s.lower()
+            if s and s_low not in seen and not any(s_low in prev.lower() for prev in found):
+                seen.add(s_low)
+                found.append(s)
+    return found
+
+
+def _find_negated_fee_disclaimers(text: str) -> List[str]:
+    """Captures explicit no-fee or payment-prohibition disclaimers negated via prefix or suffix."""
+    found: List[str] = []
+    seen = set()
+    for pat in (*_PAYMENT_DEMAND_PATTERNS, _JOB_RECRUITMENT_FEE_RE.pattern):
+        for m in re.finditer(pat, text, flags=re.IGNORECASE):
+            prefix = text[max(0, m.start() - 42):m.start()]
+            suffix = text[m.end():min(len(text), m.end() + 34)]
+            pre_m = _NEGATED_FEE_PREFIX_RE.search(prefix)
+            suf_m = _NEGATED_FEE_SUFFIX_RE.search(suffix)
+            if not (pre_m or suf_m):
+                continue
+            start_idx = m.start() - (len(prefix) - pre_m.start()) if pre_m else m.start()
+            end_idx = m.end() + (suf_m.end() if suf_m else 0)
+            s = " ".join(text[start_idx:end_idx].split()).strip(" .,:;")
+            s_low = s.lower()
             if s and s_low not in seen and not any(s_low in prev.lower() for prev in found):
                 seen.add(s_low)
                 found.append(s)
@@ -563,23 +1193,55 @@ def _analyze_credential_intent(text_without_urls: str) -> Dict[str, Any]:
             target.append(clean)
 
     for clause in clauses:
-        # Step 1: Identify and remove genuine safety-warning / prohibition spans in this clause
+        # Step 1: Identify and remove genuine safety-warning / prohibition / non-requirement spans in this clause
         warn_matches = [m.group(0) for m in _SAFETY_WARNING_RE.finditer(clause)]
         for wm in warn_matches:
             _add_unique(safety_warning_phrases, wm)
         residual = _SAFETY_WARNING_RE.sub(" ", clause).strip()
+        no_cred_req_re = re.compile(
+            r"\b(?:no|not|without\s+any|neither)\b[^.;!?\n]{0,95}?\b(?:password|passcode|otp|one[- ]time\s*password|upi\s*pin|m-?pin|atm\s*pin|cvv|credentials?|verification)\b[^.;!?\n]{0,40}?\b(?:is\s+required|are\s+required|required|needed|necessary)\b",
+            re.IGNORECASE,
+        )
+        for ncr in no_cred_req_re.finditer(residual):
+            _add_unique(safety_warning_phrases, ncr.group(0))
+        residual = no_cred_req_re.sub(" ", residual).strip()
         if not residual or not _AMBIGUOUS_SENSITIVE_TERM_RE.search(residual):
             continue
 
-        # Step 2: Detect active solicitation / direct or reported request verbs on residual text
-        req_matches = [m.group(0) for m in _ACTIVE_CRED_REQUEST_RE.finditer(residual)]
-        for rm in req_matches:
+        # Step 2: Detect active solicitation / direct, reported, or SOV mixed-language request verbs on residual text
+        req_matches = []
+        for m in _ACTIVE_CRED_REQUEST_RE.finditer(residual):
+            neg_scope = re.split(
+                r"[.!?;]|\b(?:but|however|instead|otherwise|just|so|please|kindly)\b",
+                residual[:m.start()],
+                flags=re.IGNORECASE,
+            )[-1]
+            is_negated_prefix = bool(
+                re.search(
+                    r"\b(?:never(?:\s+ever)?|do\s+not|don't|must\s+not|should\s+not|avoid|without|not)(?:\s+be)?\s*$",
+                    neg_scope,
+                    flags=re.IGNORECASE,
+                )
+            )
+            is_coordinated_prohibition = bool(
+                re.search(
+                    r"\b(?:never(?:\s+ever)?|do\s+not|don't|must\s+not|should\s+not|avoid|refrain\s+from)\b"
+                    r"[^.;!?\n]{0,90}?\b(?:or|nor|and)\s+$",
+                    neg_scope,
+                    flags=re.IGNORECASE,
+                )
+            )
+            if is_negated_prefix or is_coordinated_prohibition:
+                continue
+            req_matches.append(m.group(0))
+        sov_matches = [m.group(0) for m in _SOV_CRED_REQUEST_RE.finditer(residual)]
+        for rm in req_matches + sov_matches:
             rm_low = rm.lower()
             has_otp = bool(re.search(r"\b(?:otp|one[- ]time\s*password)\b", rm_low))
             has_upi = bool(re.search(r"\bupi\s*pin\b", rm_low))
             has_other_cred = bool(
                 re.search(
-                    r"\b(?:credentials?|login\s+details|account\s+details|sensitive\s+details|passwords?|passcodes?|m-?pins?|atm\s*pins?|cvv|card\s+numbers?|customer\s+ids?)\b",
+                    r"\b(?:credentials?|login\s+details|account\s+details|bank(?:ing)?\s+details|card\s+details|net\s*banking\s+details|sensitive\s+details|passwords?|passcodes?|m-?pins?|atm\s*pins?|pins?(?!\s*code)|cvv|card\s+numbers?|customer\s+ids?|employee\s+ids?|emp\s+ids?|staff\s+ids?|corporate\s+ids?|user\s*names?|user\s*ids?)\b",
                     rm_low,
                 )
             )
@@ -593,7 +1255,9 @@ def _analyze_credential_intent(text_without_urls: str) -> Dict[str, Any]:
                 _add_unique(cred_hits, rm)
 
         # Step 3: Anything sensitive remaining without request or warning intent -> AMBIGUOUS (UNKNOWN)
-        after_req = _ACTIVE_CRED_REQUEST_RE.sub(" ", residual)
+        after_req = _SOV_CRED_REQUEST_RE.sub(
+            " ", _ACTIVE_CRED_REQUEST_RE.sub(" ", residual)
+        )
         for m in _AMBIGUOUS_SENSITIVE_TERM_RE.finditer(after_req):
             term = m.group(0).strip()
             t_low = term.lower()
@@ -632,6 +1296,7 @@ def _extract_input_evidence(
     )
     text_without_urls = URL_EXTRACT_REGEX.sub(" ", clean_text)
 
+    awareness_phrases: List[str] = []
     if is_url_only:
         intent = {
             "has_safety_warning": False,
@@ -646,17 +1311,102 @@ def _extract_input_evidence(
         suspension_hits: List[str] = []
         urgency_hits: List[str] = []
         payment_hits: List[str] = []
+        negated_fee_disclaimers: List[str] = []
+        fee_awareness_phrases: List[str] = []
+        protective_fee_warnings: List[str] = []
+        non_awareness_text = text_without_urls
+        non_warning_text = text_without_urls
     else:
         intent = _analyze_credential_intent(text_without_urls)
-        suspension_hits = _find_exact_matches(text_without_urls, _SUSPENSION_PATTERNS)
-        urgency_hits = _find_exact_matches(text_without_urls, _URGENCY_PATTERNS)
-        payment_hits = _find_exact_matches(text_without_urls, _PAYMENT_DEMAND_PATTERNS)
+        # Separate genuinely educational/news clauses about Digital Arrest / authority scams
+        # and third-person fee-scam awareness from actual second-person coercion/demands.
+        clauses = [
+            c.strip()
+            for c in re.split(
+                r"(?:(?<!\brs\.)(?<!\bmr\.)(?<!\bdr\.)(?<!\bno\.)(?<=[.!?]))\s+|\n+|;",
+                text_without_urls,
+                flags=re.IGNORECASE,
+            )
+            if c.strip()
+        ]
+        raw_clauses = [
+            c.strip()
+            for c in re.split(
+                r"(?:(?<!\brs\.)(?<!\bmr\.)(?<!\bdr\.)(?<!\bno\.)(?<=[.!?]))\s+|\n+|;",
+                clean_text,
+                flags=re.IGNORECASE,
+            )
+            if c.strip()
+        ]
+        non_official_urls = [
+            str(u.get("url") or "")
+            for u in url_meta.get("urls_analyzed", [])
+            if not u.get("is_official")
+        ]
+        active_clauses: List[str] = []
+        fee_awareness_phrases = []
+        for idx, clause in enumerate(clauses):
+            aw_match = _DIGITAL_ARREST_AWARENESS_RE.search(clause)
+            if aw_match and not _DIRECT_COERCION_TARGET_RE.search(clause):
+                phrase = " ".join(aw_match.group(0).split()).strip(" .,:;")
+                if phrase and phrase.lower() not in {p.lower() for p in awareness_phrases}:
+                    awareness_phrases.append(phrase)
+                continue
+
+            fee_aw_match = _PAYMENT_SCAM_AWARENESS_RE.search(clause)
+            has_unverified_url_here = (
+                any(u and u in raw_clauses[idx] for u in non_official_urls)
+                if len(raw_clauses) == len(clauses)
+                else bool(non_official_urls)
+            )
+            if (
+                fee_aw_match
+                and not _DIRECT_PAYMENT_CLAUSE_BLOCK_RE.search(clause)
+                and not has_unverified_url_here
+            ):
+                phrase = " ".join(fee_aw_match.group(0).split()).strip(" .,:;")
+                if phrase and phrase.lower() not in {p.lower() for p in fee_awareness_phrases}:
+                    fee_awareness_phrases.append(phrase)
+                continue
+
+            active_clauses.append(clause)
+
+        non_awareness_text = "\n".join(active_clauses).strip()
+        # Strip only verified protective/educational spans before matching urgency phrases so
+        # attacker-awareness education ("scammers create urgent panic...") stays SAFE.
+        non_warning_text = _SAFETY_WARNING_RE.sub(" ", non_awareness_text)
+        suspension_hits = _find_exact_matches(non_awareness_text, _SUSPENSION_PATTERNS)
+        urgency_hits = _find_exact_matches(non_warning_text, _URGENCY_PATTERNS)
+        payment_hits = _find_payment_demands(non_awareness_text)
+        negated_fee_disclaimers = _find_negated_fee_disclaimers(non_awareness_text)
+        protective_fee_warnings = _find_exact_matches(
+            non_awareness_text, (_PROTECTIVE_FEE_PROHIBITION_RE.pattern,)
+        )
 
     special_hits: Dict[str, List[str]] = {}
     for pat, kind in _OTHER_COERCION_PATTERNS:
-        matches = _find_exact_matches(text_without_urls, (pat,))
+        matches = _find_exact_matches(non_warning_text, (pat,))
+        if kind == "reward_bait" and matches:
+            has_risk_support = bool(
+                payment_hits or intent["cred_hits"] or intent["otp_hits"] or intent["upi_pin_hits"]
+            )
+            matches = [
+                m
+                for m in matches
+                if not _BENIGN_FESTIVAL_PHRASE_EXCLUSION_RE.search(m)
+                and not (
+                    re.search(r"\bcomplimentary\b", m, flags=re.IGNORECASE)
+                    and not has_risk_support
+                    and not re.search(r"\b(?:won|lottery|cashback|lucky\s+draw)\b", m, flags=re.IGNORECASE)
+                )
+            ]
         if matches:
-            special_hits[kind] = matches
+            existing = special_hits.setdefault(kind, [])
+            existing_low = {x.lower() for x in existing}
+            for m in matches:
+                if m.lower() not in existing_low:
+                    existing.append(m)
+                    existing_low.add(m.lower())
 
     # Standalone "today" / "tonight" is informational unless paired with explicit threat/cred/OTP/PIN/payment signals
     if urgency_hits and not (
@@ -673,8 +1423,18 @@ def _extract_input_evidence(
 
     brand_hits: List[str] = []
     for pat, brand_label in _BRAND_MENTION_PATTERNS:
-        if re.search(pat, text_without_urls, flags=re.IGNORECASE):
+        if re.search(pat, non_awareness_text, flags=re.IGNORECASE):
             brand_hits.append(brand_label)
+
+    authority_hits: List[str] = []
+    for pat, auth_label in _AUTHORITY_IMPERSONATION_PATTERNS:
+        if re.search(pat, non_awareness_text, flags=re.IGNORECASE):
+            authority_hits.append(auth_label)
+
+    merged_safety_warnings = list(intent["safety_warning_phrases"])
+    for ap in awareness_phrases:
+        if ap.lower() not in {x.lower() for x in merged_safety_warnings}:
+            merged_safety_warnings.append(ap)
 
     url_analyses: List[Dict[str, Any]] = list(url_meta.get("urls_analyzed", []))
     shortener_urls = []
@@ -683,11 +1443,105 @@ def _extract_input_evidence(
         if any(host == s or host.endswith(f".{s}") for s in SHORTENER_DOMAINS):
             shortener_urls.append(str(item.get("url", "")))
 
+    institutional_payment_cues = (
+        _find_exact_matches(
+            non_awareness_text,
+            (_INSTITUTIONAL_FEE_TERM_RE.pattern, _INSTITUTIONAL_NOTICE_CONTEXT_RE.pattern),
+        )
+        if not is_url_only
+        else []
+    )
+    job_fee_matches = (
+        _find_payment_demands(non_awareness_text)
+        if (not is_url_only and _JOB_RECRUITMENT_FEE_RE.search(non_awareness_text))
+        else []
+    )
+    # Keep only non-negated explicit job/recruitment fee mentions or recruitment context + payment demand
+    explicit_job_fee_hits = [
+        m.group(0).strip()
+        for m in _JOB_RECRUITMENT_FEE_RE.finditer(non_awareness_text)
+        if not _NEGATED_FEE_PREFIX_RE.search(non_awareness_text[max(0, m.start() - 42):m.start()])
+    ]
+    has_explicit_course_fee = bool(_COURSE_TRAINING_FEE_RE.search(non_awareness_text)) and not is_url_only
+    has_recruitment_ctx = bool(_JOB_RECRUITMENT_CONTEXT_RE.search(non_awareness_text)) and not is_url_only
+    if has_recruitment_ctx and not explicit_job_fee_hits and "reward_bait" in special_hits:
+        if not re.search(
+            r"\b(?:internship|intern\s+role|job\b|hiring|interview|stipend|salary|ctc|placement|recruiter)\b",
+            non_awareness_text,
+            flags=re.IGNORECASE,
+        ):
+            has_recruitment_ctx = False
+    job_payment_demand = bool(
+        (explicit_job_fee_hits or (payment_hits and has_recruitment_ctx and not has_explicit_course_fee))
+        and not authority_hits
+    )
+    has_course_ctx = bool(
+        has_explicit_course_fee
+        or (_COURSE_TRAINING_CONTEXT_RE.search(non_awareness_text) and payment_hits and not job_payment_demand)
+    ) and not is_url_only
+    course_trap_flags = bool(
+        has_course_ctx
+        and (
+            _COURSE_TRAP_RED_FLAG_RE.search(non_awareness_text)
+            or _INFORMAL_PAYMENT_CHANNEL_RE.search(non_awareness_text)
+            or special_hits
+            or suspension_hits
+        )
+    )
+    informal_payment_hits = (
+        _find_exact_matches(non_awareness_text, (_INFORMAL_PAYMENT_CHANNEL_RE.pattern,))
+        if not is_url_only
+        else []
+    )
+    all_urls_official_in_ev = bool(url_analyses) and all(
+        bool(u.get("is_official")) for u in url_analyses
+    )
+    has_unverified_url_in_ev = bool(url_analyses) and not all_urls_official_in_ev
+    benign_institutional_announcement = bool(
+        not is_url_only
+        and not has_unverified_url_in_ev
+        and _ACADEMIC_ANNOUNCEMENT_ANCHOR_RE.search(non_awareness_text)
+        and _INTERNSHIP_PLACEMENT_NOTICE_RE.search(non_awareness_text)
+        and not _INSTITUTIONAL_ANNOUNCEMENT_DISQUALIFIER_RE.search(clean_text)
+        and not intent["cred_hits"]
+        and not intent["otp_hits"]
+        and not intent["upi_pin_hits"]
+        and not intent["ambiguous_cred_mentions"]
+        and not suspension_hits
+        and not urgency_hits
+        and not payment_hits
+        and not special_hits
+        and not authority_hits
+        and not informal_payment_hits
+        and not explicit_job_fee_hits
+        and not has_explicit_course_fee
+    )
+
+    benign_festival_or_hr_notice = bool(
+        not is_url_only
+        and not has_unverified_url_in_ev
+        and _BENIGN_FESTIVAL_HR_CONTEXT_RE.search(non_awareness_text)
+        and not _FESTIVAL_HR_DISQUALIFIER_RE.search(clean_text)
+        and not intent["cred_hits"]
+        and not intent["otp_hits"]
+        and not intent["upi_pin_hits"]
+        and not intent["ambiguous_cred_mentions"]
+        and not suspension_hits
+        and not urgency_hits
+        and not payment_hits
+        and not special_hits
+        and not authority_hits
+        and not informal_payment_hits
+        and not explicit_job_fee_hits
+        and not has_explicit_course_fee
+    )
+
     return {
         "is_url_only": is_url_only,
         "non_url_word_count": len(non_url_words),
-        "has_safety_warning": intent["has_safety_warning"],
-        "safety_warning_phrases": intent["safety_warning_phrases"],
+        "has_safety_warning": bool(intent["has_safety_warning"] or awareness_phrases),
+        "safety_warning_phrases": merged_safety_warnings,
+        "awareness_phrases": awareness_phrases,
         "transactional_phrases": transactional_phrases,
         "cred_hits": intent["cred_hits"],
         "otp_hits": intent["otp_hits"],
@@ -698,8 +1552,21 @@ def _extract_input_evidence(
         "suspension_hits": suspension_hits,
         "urgency_hits": urgency_hits,
         "payment_hits": payment_hits,
+        "negated_fee_disclaimers": negated_fee_disclaimers,
+        "fee_awareness_phrases": fee_awareness_phrases,
+        "protective_fee_warnings": protective_fee_warnings,
+        "benign_institutional_announcement": benign_institutional_announcement,
+        "benign_festival_or_hr_notice": benign_festival_or_hr_notice,
+        "institutional_payment_cues": institutional_payment_cues,
+        "job_payment_demand": job_payment_demand,
+        "job_fee_hits": explicit_job_fee_hits or job_fee_matches,
+        "has_course_payment_ctx": has_course_ctx,
+        "course_trap_flags": course_trap_flags,
+        "informal_payment_hits": informal_payment_hits,
+        "payment_context": "NONE",
         "special_hits": special_hits,
         "brand_hits": brand_hits,
+        "authority_hits": authority_hits,
         "shortener_urls": shortener_urls,
         "url_analyses": url_analyses,
     }
@@ -718,6 +1585,132 @@ def _dedup_text_lines(lines: List[str]) -> List[str]:
             seen.add(key)
             out.append(str(raw).strip())
     return out
+
+
+_EXPLANATION_GUARD_TOKENS = frozenset(
+    {
+        "no",
+        "not",
+        "never",
+        "neither",
+        "nor",
+        "none",
+        "without",
+        "cannot",
+        "cant",
+        "dont",
+        "doesnt",
+        "didnt",
+        "wont",
+        "wouldnt",
+        "shouldnt",
+        "couldnt",
+        "isnt",
+        "arent",
+        "wasnt",
+        "werent",
+        "hasnt",
+        "havent",
+        "hadnt",
+        "zero",
+        "only",
+        "except",
+        "unless",
+        "unlikely",
+        "false",
+        "unconfirmed",
+        "partially",
+        "almost",
+    }
+)
+
+
+def _explanation_tokens(text: str) -> List[str]:
+    """Extracts ordered alphanumeric/domain tokens preserving numbers and negation words."""
+    cleaned = (text or "").lower().replace("'", "").replace("\u2019", "")
+    cleaned = re.sub(r"(?<=\d),(?=\d)", "", cleaned)
+    return re.findall(r"[a-z0-9]+(?:\.[a-z0-9]+)*", cleaned)
+
+
+def _split_explanation_clauses(text: str) -> List[str]:
+    """Splits explanations on sentence/semicolon boundaries without breaking domains or 'Rs.'."""
+    parts = re.split(r"(?:[;!?]+|(?<!\brs)(?<!\br)\.)(?:\s+|$)", text.strip(), flags=re.IGNORECASE)
+    return [part.strip() for part in parts if part and _explanation_tokens(part)]
+
+
+def _split_explanation_clauses_with_punct(text: str) -> List[str]:
+    """Splits explanations while keeping trailing clause punctuation for clean reconstruction."""
+    pattern = re.compile(r".+?(?:[;!?]+|(?<!\brs)(?<!\br)\.)(?=\s+|$)|.+$", flags=re.IGNORECASE)
+    return [m.group(0).strip() for m in pattern.finditer(text.strip()) if _explanation_tokens(m.group(0))]
+
+
+def _is_safe_contiguous_sublist(sub: List[str], sup: List[str]) -> bool:
+    """Checks ordered contiguous containment while preserving differing negation or qualifiers."""
+    if not sub or len(sub) > len(sup):
+        return False
+    n = len(sub)
+    for idx in range(len(sup) - n + 1):
+        if sup[idx : idx + n] == sub:
+            outer = sup[:idx] + sup[idx + n :]
+            if not any(tok in _EXPLANATION_GUARD_TOKENS for tok in outer):
+                return True
+    return False
+
+
+def _combine_distinct_explanations(primary: str, secondary: str) -> str:
+    """Combines primary summary and score-alignment notes without dropping distinct information."""
+    p = " ".join((primary or "").split()).strip()
+    s = " ".join((secondary or "").split()).strip()
+    if not p:
+        return s
+    if not s:
+        return p
+
+    p_tokens = _explanation_tokens(p)
+    s_tokens = _explanation_tokens(s)
+    if not p_tokens:
+        return s
+    if not s_tokens:
+        return p
+
+    if p_tokens == s_tokens:
+        return p
+
+    p_clauses = _split_explanation_clauses(p)
+    s_clauses = _split_explanation_clauses(s)
+    p_clause_tokens = [_explanation_tokens(c) for c in p_clauses]
+    s_clause_tokens = [_explanation_tokens(c) for c in s_clauses]
+
+    if p_clause_tokens and s_clause_tokens:
+        if all(
+            any(ct == st or _is_safe_contiguous_sublist(ct, st) for st in s_clause_tokens)
+            for ct in p_clause_tokens
+        ):
+            return s
+        if all(
+            any(st == ct or _is_safe_contiguous_sublist(st, ct) for ct in p_clause_tokens)
+            for st in s_clause_tokens
+        ):
+            return p
+
+    if _is_safe_contiguous_sublist(s_tokens, p_tokens):
+        return p
+    if _is_safe_contiguous_sublist(p_tokens, s_tokens):
+        return s
+
+    s_raw_clauses = _split_explanation_clauses_with_punct(s)
+    if len(s_raw_clauses) == len(s_clause_tokens) and len(s_raw_clauses) > 1:
+        kept_clauses = [
+            raw_c
+            for raw_c, st in zip(s_raw_clauses, s_clause_tokens)
+            if not any(st == ct or _is_safe_contiguous_sublist(st, ct) for ct in p_clause_tokens)
+        ]
+        if not kept_clauses:
+            return p
+        if len(kept_clauses) < len(s_raw_clauses):
+            return f"{p} {' '.join(kept_clauses)}".strip()
+
+    return f"{p} {s}".strip()
 
 
 _ROLE_SUFFIX_RE = re.compile(
@@ -1001,18 +1994,38 @@ def _build_structured_evidence(
             "No time-pressure or emergency verification directive was detected.",
         )
 
-    # 6. Payment demand
+    # 6. Payment demand (context-aware: verified institutional vs unverified vs fraudulent)
     if ev["payment_hits"]:
         quoted = ", ".join(f'"{h}"' for h in ev["payment_hits"][:3])
-        _register(
-            "payment_demand",
-            "Payment demand",
-            "DETECTED",
-            quoted,
-            "Message demands an upfront payment, deposit, or fee transfer.",
-        )
-        for h in ev["payment_hits"][:3]:
-            _add_highlight(h)
+        p_ctx = ev.get("payment_context")
+        if p_ctx == "VERIFIED_INSTITUTIONAL":
+            _register(
+                "payment_demand",
+                "Payment demand",
+                "NOT_DETECTED",
+                f"Verified institutional fee notice ({quoted}) via official academic portal",
+                "Institutional tuition/examination fee notice matched a verified official academic HTTPS domain with zero scam coercion cues.",
+            )
+        elif p_ctx == "UNVERIFIED_PAYMENT":
+            _register(
+                "payment_demand",
+                "Payment demand",
+                "UNKNOWN",
+                quoted,
+                "Message mentions a payment or fee without sufficient official institutional portal verification; confirm directly with the organization before paying.",
+            )
+            for h in ev["payment_hits"][:3]:
+                _add_highlight(h)
+        else:
+            _register(
+                "payment_demand",
+                "Payment demand",
+                "DETECTED",
+                quoted,
+                "Message demands an upfront payment, deposit, or fee transfer.",
+            )
+            for h in ev["payment_hits"][:3]:
+                _add_highlight(h)
     else:
         _register(
             "payment_demand",
@@ -1242,6 +2255,7 @@ def _build_structured_evidence(
         ("group_or_no_interview", "Group funnel / zero-interview offer"),
         ("apk_file", "Android .apk download reference"),
         ("reward_bait", "Cashback / reward / lottery bait"),
+        ("offer_cancellation", "Conditional offer-cancellation coercion"),
         ("extortion", "Digital arrest / warrant extortion"),
     ):
         if kind in ev["special_hits"]:
@@ -1250,7 +2264,7 @@ def _build_structured_evidence(
             for h in ev["special_hits"][kind][:2]:
                 _add_highlight(h)
 
-    if ev["brand_hits"]:
+    if ev["brand_hits"] and has_any_risk_cue:
         detected_evidence.append(
             f"Brand / agency referenced in text: {', '.join(ev['brand_hits'])}"
         )
@@ -1329,6 +2343,10 @@ def _build_structured_evidence(
     ):
         if not any("Official HTTPS allowlist" in x or "Anti-OTP / PIN safety warning" in x for x in detected_evidence):
             detected_evidence.insert(0, "No specific risk indicators detected.")
+        if ev.get("payment_context") == "VERIFIED_INSTITUTIONAL":
+            detected_evidence.append(
+                "Verified institutional payment context: legitimate academic/examination fee notice via official HTTPS portal."
+            )
         if ev["transactional_phrases"]:
             quoted_tx = ", ".join(f'"{h}"' for h in ev["transactional_phrases"][:3])
             detected_evidence.append(f"Informational / transactional wording observed: {quoted_tx}")
@@ -1358,7 +2376,7 @@ def _build_structured_evidence(
             general_risk_indicators.append(
                 "General risk indicator: Verify sensitive account notices independently inside an official app or bookmarked portal."
             )
-    elif url_classification in {"NO_URL", "SUSPICIOUS", "UNKNOWN", "ATS_PORTAL", "VERIFY_FIRST"} and not ev["url_analyses"]:
+    elif url_classification in {"NO_URL", "SUSPICIOUS", "UNKNOWN", "ATS_PORTAL", "VERIFY_FIRST", "NEEDS_CONTEXT"} and not ev["url_analyses"]:
         general_risk_indicators.append(
             "General advice: No web link was detected in this message; verify the sender directly inside the official mobile app or helpline before responding."
         )
@@ -1366,7 +2384,7 @@ def _build_structured_evidence(
         general_risk_indicators.append(
             "General advice: Avoid entering credentials over unencrypted HTTP links or unverified domains; verify HTTPS ownership first."
         )
-    elif url_classification in {"UNKNOWN", "ATS_PORTAL", "VERIFY_FIRST"}:
+    elif url_classification in {"UNKNOWN", "ATS_PORTAL", "VERIFY_FIRST", "NEEDS_CONTEXT"}:
         general_risk_indicators.append(
             "General advice: Absence of known threat-intel hits does not verify safety—confirm domain ownership and HTTPS legitimacy before transacting."
         )
@@ -1387,6 +2405,18 @@ def _build_structured_evidence(
             for it in evidence_items
             if it["status"] == "DETECTED" and it["indicator"] != "Anti-OTP / PIN safety warning"
         ]
+        for kind, label in (
+            ("extortion", "Digital arrest / extortion coercion"),
+            ("qr_collect", "QR / UPI collect prompt"),
+            ("remote_access", "Remote screen-sharing app"),
+            ("group_or_no_interview", "Group funnel / zero-interview offer"),
+            ("apk_file", "Android .apk download"),
+            ("reward_bait", "Cashback / reward / lottery bait"),
+            ("offer_cancellation", "Conditional offer-cancellation coercion"),
+        ):
+            if kind in ev["special_hits"]:
+                quoted_sp = ", ".join(f'"{h}"' for h in ev["special_hits"][kind][:2])
+                detected_parts.append(f"{label} ({quoted_sp})")
         if ev["brand_hits"]:
             detected_parts.append(f"Brand mention ({', '.join(ev['brand_hits'])})")
         reality_check = (
@@ -1405,8 +2435,12 @@ def _build_structured_evidence(
             if detected_parts
             else "Moderate structural caution without confirmed malicious indicators."
         )
-    elif url_classification in {"NO_URL", "UNKNOWN", "ATS_PORTAL", "VERIFY_FIRST"}:
-        if ev.get("ambiguous_cred_mentions"):
+    elif url_classification in {"NO_URL", "UNKNOWN", "ATS_PORTAL", "VERIFY_FIRST", "NEEDS_CONTEXT"}:
+        if ev.get("payment_context") == "UNVERIFIED_PAYMENT":
+            reality_check = score_alignment_note or (
+                "Needs Context: Message requests a payment or fee without verified official domain or sender proof; confirm independently before paying."
+            )
+        elif ev.get("ambiguous_cred_mentions"):
             reality_check = (
                 "Unknown / Ambiguous Intent: Credential term was mentioned without clear solicitation or safety-warning context; verify independently."
             )
@@ -1428,6 +2462,36 @@ def _build_structured_evidence(
             reality_check = (
                 "Benign Communication: No specific risk indicators detected. "
                 f"Anti-OTP/PIN safety warning observed ({', '.join(ev['safety_warning_phrases'][:1])})."
+            )
+        elif ev.get("protective_fee_warnings") or ev.get("fee_awareness_phrases"):
+            notes = ev.get("protective_fee_warnings") or ev.get("fee_awareness_phrases") or []
+            label = (
+                "Protective fee guidance observed"
+                if ev.get("protective_fee_warnings") and not ev.get("fee_awareness_phrases")
+                else "Educational fee-scam awareness & protective guidance observed"
+                if ev.get("protective_fee_warnings") and ev.get("fee_awareness_phrases")
+                else "Educational third-person fee-scam awareness observed"
+            )
+            reality_check = (
+                "Benign Communication: No active payment demand detected. "
+                f"{label} ({', '.join(notes[:1])})."
+            )
+        elif ev.get("negated_fee_disclaimers"):
+            reality_check = (
+                "Benign Communication: No active payment demand detected. "
+                f"Explicit no-fee notice observed ({', '.join(ev['negated_fee_disclaimers'][:1])})."
+            )
+        elif ev.get("benign_institutional_announcement"):
+            reality_check = (
+                "Benign Institutional Announcement: Campus/academic placement or orientation wording detected "
+                "with zero fee demands, credentials, urgency, or unverified links "
+                "(content-only check; sender identity not independently authenticated)."
+            )
+        elif ev.get("benign_festival_or_hr_notice"):
+            reality_check = (
+                "Benign Festival / HR Communication: Greeting, official HR payroll notice, celebration, "
+                "or legitimate loyalty/coupon wording detected with zero scam bait, credential requests, "
+                "payment demands, or unverified links."
             )
         else:
             reality_check = "Benign Communication: No specific risk indicators detected in this message."
@@ -1455,6 +2519,13 @@ def _build_structured_evidence(
                 else "Never reply or provide passwords, OTPs, CVV, or UPI PIN to unverified SMS senders or callers."
             ),
         ]
+    elif ev.get("payment_context") == "UNVERIFIED_PAYMENT":
+        dos = [
+            "Verify the fee notice and exact payment link directly on the institution's official website or accounts office before paying.",
+        ]
+        donts = [
+            "Do not transfer money or pay fees to unverified links, forwarded messages, or personal UPI IDs based only on an institution name.",
+        ]
     elif url_classification == "NO_URL":
         dos = [
             "Verify sender identity directly inside the organization's official mobile app or verified helpline before acting.",
@@ -1476,6 +2547,13 @@ def _build_structured_evidence(
         donts = [
             "Do not assume an unknown domain is safe solely because no threat match was found.",
         ]
+    elif ev.get("payment_context") == "VERIFIED_INSTITUTIONAL":
+        dos = [
+            "Continue completing institutional fee payments directly through the verified official academic portal.",
+        ]
+        donts = [
+            "Never pay fees via forwarded third-party links or personal UPI IDs even when they cite your college name.",
+        ]
     else:
         dos = [
             "Continue accessing banking and account portals directly through verified apps or bookmarks.",
@@ -1493,6 +2571,193 @@ def _build_structured_evidence(
         "reality_check": reality_check,
         "recommended_actions": {"dos": dos, "donts": donts},
     }
+
+
+def _build_evidence_reason_codes(
+    *,
+    verdict: str,
+    url_classification: str,
+    trap_type: str,
+    ev: Dict[str, Any],
+    evidence_map: Dict[str, Dict[str, Any]],
+    url_results: List[Dict[str, Any]],
+) -> List[str]:
+    """Derives deterministic, non-contradictory reason codes strictly from observed evidence."""
+    codes: List[str] = []
+
+    def _add(code: str) -> None:
+        if code and code not in codes:
+            codes.append(code)
+
+    if verdict == "SAFE":
+        if evidence_map["safety_warning"]["status"] == "DETECTED":
+            _add("PROTECTIVE_SAFETY_WARNING")
+        if ev.get("payment_context") == "VERIFIED_INSTITUTIONAL":
+            _add("VERIFIED_INSTITUTIONAL_PAYMENT")
+        raw_url_analyses = ev.get("url_analyses") or []
+        all_meta_verified_https = bool(raw_url_analyses) and all(
+            bool(u.get("is_official"))
+            and str(u.get("scheme") or "").lower() == "https"
+            and str(u.get("url_classification") or "") == "BENIGN"
+            and "VERIFIED_OFFICIAL_DOMAIN" in (u.get("lexical_flags") or [])
+            for u in raw_url_analyses
+        )
+        all_results_verified_https = bool(url_results) and all(
+            bool(u.get("is_official"))
+            and str(u.get("scheme") or "").lower() == "https"
+            and str(u.get("reputation") or "") == "VERIFIED_OFFICIAL"
+            and "VERIFIED_OFFICIAL_DOMAIN" in (u.get("lexical_flags") or [])
+            for u in url_results
+        )
+        if all_meta_verified_https and all_results_verified_https:
+            _add("VERIFIED_OFFICIAL_HTTPS_DOMAIN")
+        if ev.get("transactional_phrases"):
+            _add("TRANSACTIONAL_BANK_NOTICE")
+        if ev.get("negated_fee_disclaimers"):
+            _add("NO_FEE_DISCLOSURE_SAFE")
+        if ev.get("fee_awareness_phrases"):
+            _add("EDUCATIONAL_FEE_SCAM_AWARENESS")
+        if ev.get("protective_fee_warnings"):
+            _add("PROTECTIVE_FEE_PROHIBITION")
+        if ev.get("benign_institutional_announcement"):
+            _add("BENIGN_INSTITUTIONAL_ANNOUNCEMENT")
+        if not codes:
+            _add("NO_THREAT_INDICATORS_DETECTED")
+        return codes
+
+    if verdict in {"NEEDS_CONTEXT", "VERIFY_FIRST", "UNKNOWN"}:
+        if ev.get("payment_context") == "UNVERIFIED_PAYMENT":
+            _add("UNVERIFIED_PAYMENT_CONTEXT")
+            if not url_results:
+                _add("MISSING_OFFICIAL_INSTITUTIONAL_URL")
+            else:
+                _add("UNVERIFIED_PAYMENT_DOMAIN")
+        if ev.get("ambiguous_cred_mentions"):
+            _add("AMBIGUOUS_CREDENTIAL_MENTION_MISSING_INTENT")
+        if trap_type == "verified_ats_job_link":
+            _add("ATS_PORTAL_SENDER_VERIFICATION_NEEDED")
+        elif trap_type == "official_domain_apk_verify_first":
+            _add("VERIFIED_OFFICIAL_HTTPS_DOMAIN")
+            _add("APK_DISTRIBUTION_UNVERIFIED")
+        elif trap_type == "likely_careers_portal":
+            _add("CAREERS_PORTAL_OWNERSHIP_VERIFICATION_NEEDED")
+        elif trap_type == "non_standard_brand_domain":
+            _add("NON_STANDARD_BRAND_PORTAL_VERIFICATION_NEEDED")
+        elif trap_type == "unverified_gift_or_bonus_link":
+            _add("UNVERIFIED_FESTIVAL_OR_BONUS_LINK_CONTEXT")
+        elif trap_type == "urgency_only_review":
+            _add("STANDALONE_URGENCY_WITHOUT_THREAT_INDICATORS")
+        elif trap_type == "unconfirmed_ml_review":
+            _add("ML_SIMILARITY_WITHOUT_EXPLICIT_INDICATORS")
+        for u in url_results:
+            rep = str(u.get("reputation") or "")
+            u_cls = str(u.get("url_classification") or "")
+            if rep == "KNOWN_EVENT_PLATFORM":
+                _add("EVENT_PLATFORM_ORGANIZER_VERIFICATION_NEEDED")
+            elif rep == "OFFICIAL_PLATFORM_LINK":
+                _add("OFFICIAL_PLATFORM_SENDER_VERIFICATION_NEEDED")
+            elif u_cls == "UNKNOWN":
+                _add("UNVERIFIED_EXTERNAL_DOMAIN_REPUTATION")
+        if not codes:
+            _add("INSUFFICIENT_VERIFICATION_EVIDENCE")
+        return codes
+
+    # High-risk / Suspicious verdicts: map strictly to concrete detected evidence (never generic UNKNOWN)
+    if evidence_map["otp_request"]["status"] == "DETECTED":
+        _add("OTP_HARVESTING_REQUEST")
+    if evidence_map["upi_pin_request"]["status"] == "DETECTED":
+        _add("UPI_PIN_HARVESTING_REQUEST")
+    if evidence_map["credential_request"]["status"] == "DETECTED":
+        _add("CREDENTIAL_HARVESTING_REQUEST")
+
+    special = ev.get("special_hits") or {}
+    if "extortion" in special or trap_type == "digital_arrest_impersonation":
+        if "extortion" in special:
+            _add("DIGITAL_ARREST_COERCION")
+        if ev.get("authority_hits") or evidence_map["bank_impersonation"]["status"] == "DETECTED":
+            _add("AUTHORITY_IMPERSONATION")
+
+    if ev.get("job_payment_demand") or (
+        trap_type == "fake_job_internship_trap"
+        and evidence_map["payment_demand"]["status"] == "DETECTED"
+    ):
+        _add("RECRUITMENT_PAYMENT_DEMAND")
+    elif ev.get("suspicious_course_demand") or (
+        trap_type == "paid_course_certificate_trap"
+        and evidence_map["payment_demand"]["status"] == "DETECTED"
+    ):
+        _add("SUSPICIOUS_COURSE_PAYMENT_DEMAND")
+    elif evidence_map["payment_demand"]["status"] == "DETECTED":
+        _add("UPFRONT_PAYMENT_DEMAND")
+
+    if evidence_map["bank_impersonation"]["status"] == "DETECTED":
+        if ev.get("authority_hits"):
+            _add("AUTHORITY_IMPERSONATION")
+        elif any(b in _FINANCIAL_BRAND_LABELS for b in (ev.get("brand_hits") or [])):
+            _add("BANK_BRAND_IMPERSONATION")
+        else:
+            _add("BRAND_IMPERSONATION")
+
+    if evidence_map["account_suspension"]["status"] == "DETECTED":
+        _add("ACCOUNT_SUSPENSION_THREAT")
+    if evidence_map["urgency"]["status"] == "DETECTED":
+        _add("COERCIVE_URGENCY_PRESSURE")
+    if ev.get("informal_payment_hits"):
+        _add("INFORMAL_PAYMENT_CHANNEL")
+    if "qr_collect" in special:
+        _add("QR_COLLECT_PAYMENT_PROMPT")
+    if "remote_access" in special:
+        _add("REMOTE_ACCESS_APP_COERCION")
+    if "group_or_no_interview" in special:
+        _add("GROUP_FUNNEL_RECRUITMENT")
+    has_unverified_apk_ev = any(
+        "HTML_APK_DOWNLOAD_LURE" in (u.get("lexical_flags") or [])
+        or (
+            (
+                "APK_DOWNLOAD_DETECTED" in (u.get("lexical_flags") or [])
+                or bool((u.get("live_metadata") or {}).get("is_apk_download"))
+            )
+            and not bool(u.get("is_official"))
+        )
+        for u in url_results
+    )
+    if "apk_file" in special or has_unverified_apk_ev:
+        _add("SUSPICIOUS_APK_DOWNLOAD")
+    if "reward_bait" in special:
+        _add("PRIZE_CASHBACK_BAIT")
+    if "offer_cancellation" in special:
+        _add("OFFER_CANCELLATION_COERCION")
+
+    for u in url_results:
+        for flag in (u.get("lexical_flags") or []):
+            clean_flag = str(flag).split(" ", 1)[0].strip().upper()
+            if clean_flag in {
+                "BRAND_IMPERSONATION",
+                "SUBDOMAIN_DOMAIN_SPOOF",
+                "SUSPICIOUS_TLD",
+                "AT_SYMBOL_REDIRECT",
+                "RAW_IP_URL",
+                "HOMOGRAPH_OR_PUNYCODE",
+                "THREAT_INTEL_HIT",
+                "UNENCRYPTED_HTTP",
+                "HIGH_HOSTNAME_ENTROPY",
+                "CROSS_DOMAIN_REDIRECT",
+                "CROSS_DOMAIN_FORM_ACTION",
+                "HTML_CLIENT_REDIRECT",
+                "SSRF_BLOCKED",
+                "SSRF_BLOCKED_REDIRECT",
+            }:
+                _add(clean_flag)
+
+    if ev.get("shortener_urls"):
+        _add("URL_SHORTENER_REDIRECT")
+
+    if not codes:
+        if url_classification == "SUSPICIOUS":
+            _add("STRUCTURAL_URL_CAUTION")
+        else:
+            _add("ML_SCAM_PATTERN_MATCH")
+    return codes
 
 
 class UrlMatterClassifier:
@@ -1566,10 +2831,73 @@ class UrlMatterClassifier:
 
         no_urls_present = url_classification == "NO_URL" or (ev is not None and not ev.get("url_analyses"))
         if ev:
-            if (ev.get("otp_hits") or ev.get("upi_pin_hits") or "qr_collect" in ev.get("special_hits", {}) or "remote_access" in ev.get("special_hits", {})) and not ev.get("suspension_hits") and not ev.get("cred_hits"):
+            lookalike_or_redirect_flags = {
+                "BRAND_IMPERSONATION",
+                "SUBDOMAIN_DOMAIN_SPOOF",
+                "HTML_CLIENT_REDIRECT",
+                "CROSS_DOMAIN_FORM_ACTION",
+                "CROSS_DOMAIN_REDIRECT",
+                "HOMOGRAPH_OR_PUNYCODE",
+                "AT_SYMBOL_REDIRECT",
+            }
+            has_lookalike_or_redirect_url = (not no_urls_present) and any(
+                lookalike_or_redirect_flags
+                & {str(f).split(" ", 1)[0].strip().upper() for f in (u.get("lexical_flags") or [])}
+                for u in (ev.get("url_analyses") or [])
+            )
+            has_extortion = bool(ev.get("special_hits", {}).get("extortion"))
+            has_authority_impersonation = bool(ev.get("authority_hits")) and (
+                has_extortion
+                or bool(ev.get("payment_hits"))
+                or bool(ev.get("suspension_hits"))
+                or bool(ev.get("special_hits", {}).get("remote_access"))
+            )
+            if has_extortion or has_authority_impersonation:
+                return "digital_arrest_impersonation"
+            if (
+                (
+                    ev.get("upi_pin_hits")
+                    or "qr_collect" in ev.get("special_hits", {})
+                    or "remote_access" in ev.get("special_hits", {})
+                )
+                and not ev.get("suspension_hits")
+            ) or (
+                ev.get("otp_hits")
+                and not ev.get("suspension_hits")
+                and not ev.get("cred_hits")
+            ):
                 return "qr_otp_payment_trap"
-            if ev.get("cred_hits") and (ev.get("brand_hits") or ev.get("suspension_hits") or ev.get("urgency_hits") or ev.get("otp_hits")):
-                return "otp_credential_scam" if no_urls_present else "lookalike_redirect_phishing"
+            if ev.get("cred_hits") and (
+                ev.get("brand_hits")
+                or ev.get("suspension_hits")
+                or ev.get("urgency_hits")
+                or ev.get("otp_hits")
+                or not ev.get("job_payment_demand")
+            ):
+                return "lookalike_redirect_phishing" if has_lookalike_or_redirect_url else "otp_credential_scam"
+            if ev.get("job_payment_demand"):
+                return "fake_job_internship_trap"
+            if ev.get("suspicious_course_demand"):
+                return "paid_course_certificate_trap"
+            if ev.get("special_hits", {}).get("reward_bait"):
+                return "lookalike_redirect_phishing" if has_lookalike_or_redirect_url else "qr_otp_payment_trap"
+            if ev.get("payment_hits") and not ev.get("transactional_phrases"):
+                return "lookalike_redirect_phishing" if has_lookalike_or_redirect_url else "qr_otp_payment_trap"
+            if not no_urls_present and url_classification == "MALICIOUS":
+                redirect_phish_flags = {
+                    "HTML_CLIENT_REDIRECT",
+                    "CROSS_DOMAIN_FORM_ACTION",
+                    "BRAND_IMPERSONATION",
+                    "SUSPICIOUS_TLD",
+                }
+                if any(
+                    redirect_phish_flags & {
+                        str(f).split(" ", 1)[0].strip().upper()
+                        for f in (u.get("lexical_flags") or [])
+                    }
+                    for u in (ev.get("url_analyses") or [])
+                ):
+                    return "lookalike_redirect_phishing"
 
         if (
             self.scam_archetype_matrix is None
@@ -1771,6 +3099,10 @@ class UrlMatterClassifier:
                         adj_p = max(0.12, min(0.20, u_score_struct if u_score_struct > 0 else 0.18))
                         u_verdict = "VERIFY_FIRST"
                         u_class = "VERIFY_FIRST"
+                    elif u_class == "VERIFY_FIRST" and rep_val == "VERIFIED_OFFICIAL":
+                        adj_p = max(0.14, min(0.20, u_score_struct if u_score_struct > 0 else 0.18))
+                        u_verdict = "VERIFY_FIRST"
+                        u_class = "VERIFY_FIRST"
                     elif rep_val in {"KNOWN_EVENT_PLATFORM", "OFFICIAL_PLATFORM_LINK"}:
                         adj_p = max(0.12, min(0.20, u_score_struct if u_score_struct > 0 else 0.16))
                         u_verdict = "UNKNOWN"
@@ -1787,6 +3119,7 @@ class UrlMatterClassifier:
                         "verdict": u_verdict,
                         "url_classification": u_class,
                         "reputation": detail.get("reputation", "UNVERIFIED_EXTERNAL_DOMAIN"),
+                        "is_official": bool(detail.get("is_official")),
                         "hostname": detail.get("hostname", ""),
                         "scheme": detail.get("scheme", "https"),
                         "domain_age_days": detail.get("domain_age_days"),
@@ -1797,6 +3130,41 @@ class UrlMatterClassifier:
                         or build_destination_preview(detail),
                     }
                 )
+
+        # Propagate bounded HTML page_signals from URLs into NLP evidence (already gated per-flag in url_engine)
+        for u in url_results:
+            u_flags = set(u.get("lexical_flags") or [])
+            ps = (u.get("live_metadata") or {}).get("page_signals") or {}
+            if "PAGE_PASSWORD_FORM" in u_flags and "HTML password login form" not in ev["cred_hits"]:
+                ev["cred_hits"].append("HTML password login form")
+            if "PAGE_OTP_HARVEST" in u_flags and "HTML OTP/CVV verification prompt" not in ev["otp_hits"]:
+                ev["otp_hits"].append("HTML OTP/CVV verification prompt")
+            if "PAGE_UPI_PIN_OR_PAYMENT" in u_flags:
+                hints = set(ps.get("sensitive_field_hints") or [])
+                if "upi_pin" in hints or ps.get("page_upi_pin_or_payment_prompt"):
+                    if "upi_pin" in hints and "HTML UPI PIN/payment prompt" not in ev["upi_pin_hits"]:
+                        ev["upi_pin_hits"].append("HTML UPI PIN/payment prompt")
+                    elif "HTML payment prompt" not in ev["payment_hits"]:
+                        ev["payment_hits"].append("HTML payment prompt")
+                for handle in (ps.get("page_upi_handles") or []):
+                    if handle not in ev.get("informal_payment_hits", []):
+                        ev.setdefault("informal_payment_hits", []).append(handle)
+            if "HTML_APK_DOWNLOAD_LURE" in u_flags and "apk_file" not in ev["special_hits"]:
+                ev["special_hits"]["apk_file"] = "HTML .apk download link"
+            if "PAGE_BRAND_MISMATCH" in u_flags:
+                _brand_canonical = {
+                    "SBI": "SBI / YONO",
+                    "HDFC": "HDFC Bank",
+                    "ICICI": "ICICI Bank",
+                    "AXIS": "Axis Bank",
+                    "INDIA POST": "IndiaPost",
+                }
+                for b in (ps.get("claimed_brands") or []):
+                    canon_b = _brand_canonical.get(str(b).upper(), str(b))
+                    if canon_b not in ev.get("brand_hits", []):
+                        ev.setdefault("brand_hits", []).append(canon_b)
+                    if canon_b in _FINANCIAL_BRAND_LABELS:
+                        ev["bank_brand_impersonation"] = True
 
         score_alignment_applied = False
         score_alignment_note = ""
@@ -1823,7 +3191,18 @@ class UrlMatterClassifier:
             or any(
                 kw in str(flag).upper()
                 for flag in (u.get("lexical_flags") or [])
-                for kw in ("BRAND_IMPERSONATION", "LOOKALIKE", "SUSPICIOUS_TLD", "DECEPTIVE", "HOMOGRAPH", "THREAT_INTEL_HIT", "CROSS_DOMAIN_REDIRECT")
+                for kw in (
+                    "BRAND_IMPERSONATION",
+                    "LOOKALIKE",
+                    "SUSPICIOUS_TLD",
+                    "DECEPTIVE",
+                    "HOMOGRAPH",
+                    "THREAT_INTEL_HIT",
+                    "CROSS_DOMAIN_REDIRECT",
+                    "PAGE_BRAND_MISMATCH",
+                    "CROSS_DOMAIN_FORM_ACTION",
+                    "HTML_CLIENT_REDIRECT",
+                )
             )
             for u in url_results
         )
@@ -1832,20 +3211,119 @@ class UrlMatterClassifier:
             bool(u.get("is_official")) and str(u.get("scheme") or "https").lower() == "https"
             for u in url_meta.get("urls_analyzed", [])
         )
+        has_verified_institutional_url = all_urls_official and any(
+            bool(u.get("is_official"))
+            and (
+                str(u.get("registered_domain") or "").lower() in _ACADEMIC_OFFICIAL_ALLOWLIST
+                or str(u.get("registered_domain") or "").lower().endswith((".ac.in", ".edu", ".edu.in"))
+            )
+            for u in url_meta.get("urls_analyzed", [])
+        )
+        has_coercive_urgency = any(
+            u.strip().lower() in _COERCIVE_URGENCY_WORDS
+            or u.strip().lower().startswith("within ")
+            for u in ev["urgency_hits"]
+        )
+        job_payment_demand = bool(ev.get("job_payment_demand")) and not has_verified_institutional_url
+        if not job_payment_demand:
+            ev["job_payment_demand"] = False
+        is_high_risk_course_trap = bool(
+            ev.get("has_course_payment_ctx")
+            and not has_verified_institutional_url
+            and not job_payment_demand
+            and (
+                ev.get("course_trap_flags")
+                or has_phishing_or_lookalike_flag
+                or (ev.get("brand_hits") and not all_urls_official)
+                or (has_coercive_urgency and bool(ev["payment_hits"]))
+            )
+        )
+        is_suspicious_course_demand = bool(
+            ev.get("has_course_payment_ctx")
+            and not has_verified_institutional_url
+            and not job_payment_demand
+            and not is_high_risk_course_trap
+            and (
+                bool(_COURSE_TRAINING_FEE_RE.search(normalized_input))
+                or has_coercive_urgency
+                or matter_prob >= 0.45
+                or "UNKNOWN" in url_classes_all
+                or "SUSPICIOUS" in url_classes_all
+            )
+        )
+        ev["suspicious_course_demand"] = bool(is_high_risk_course_trap or is_suspicious_course_demand)
+        has_bank_or_brand_payment = bool(
+            ev.get("brand_hits")
+            and ev["payment_hits"]
+            and not ev["transactional_phrases"]
+            and not has_verified_institutional_url
+        )
+        verified_institutional_payment = bool(
+            ev["payment_hits"]
+            and ev.get("institutional_payment_cues")
+            and has_verified_institutional_url
+            and not ev["cred_hits"]
+            and not ev["otp_hits"]
+            and not ev["upi_pin_hits"]
+            and not ev.get("ambiguous_cred_mentions")
+            and not ev["suspension_hits"]
+            and not ev.get("authority_hits")
+            and not ev["special_hits"]
+            and not ev.get("informal_payment_hits")
+            and not job_payment_demand
+            and not ev["suspicious_course_demand"]
+            and not has_coercive_urgency
+            and not has_phishing_or_lookalike_flag
+            and "MALICIOUS" not in url_classes_all
+            and "SUSPICIOUS" not in url_classes_all
+        )
         has_active_risk_signals = bool(
             ev["cred_hits"]
             or ev["otp_hits"]
             or ev["upi_pin_hits"]
             or ev["suspension_hits"]
             or ev["urgency_hits"]
-            or ev["payment_hits"]
+            or (ev["payment_hits"] and not verified_institutional_payment)
             or ev["special_hits"]
             or "MALICIOUS" in url_classes_all
+        )
+        has_ssrf_blocked = any(
+            "SSRF_BLOCKED" in (u.get("lexical_flags") or [])
+            or "SSRF_BLOCKED_REDIRECT" in (u.get("lexical_flags") or [])
+            or ((u.get("live_metadata") or {}).get("fetch_status") == "SSRF_BLOCKED")
+            for u in url_results
+        )
+        has_official_apk_download = any(
+            (
+                "APK_DOWNLOAD_DETECTED" in (u.get("lexical_flags") or [])
+                or bool((u.get("live_metadata") or {}).get("is_apk_download"))
+            )
+            and bool(u.get("is_official"))
+            for u in url_results
+        )
+        has_unverified_apk_download = any(
+            "HTML_APK_DOWNLOAD_LURE" in (u.get("lexical_flags") or [])
+            or (
+                (
+                    "APK_DOWNLOAD_DETECTED" in (u.get("lexical_flags") or [])
+                    or bool((u.get("live_metadata") or {}).get("is_apk_download"))
+                )
+                and not bool(u.get("is_official"))
+            )
+            for u in url_results
+        )
+        has_html_client_redirect_only = any(
+            "HTML_CLIENT_REDIRECT" in (u.get("lexical_flags") or [])
+            for u in url_results
         )
         hard_security_override = bool(
             any_threat_intel_hit
             or has_active_risk_signals
             or has_phishing_or_lookalike_flag
+            or has_ssrf_blocked
+            or has_unverified_apk_download
+            or has_official_apk_download
+            or has_html_client_redirect_only
         )
         user_match_safe_blocked = bool(
             user_match
@@ -1888,6 +3366,54 @@ class UrlMatterClassifier:
                 detected_trap_type = self.detect_trap_type(
                     normalized_input, scam_probability, url_classification, ev
                 )
+                if has_ssrf_blocked:
+                    ssrf_hosts = ", ".join(
+                        dict.fromkeys(
+                            str(
+                                (u.get("live_metadata") or {}).get("final_domain")
+                                or u.get("hostname")
+                                or u.get("url")
+                            )
+                            for u in url_results
+                            if (
+                                "SSRF_BLOCKED" in (u.get("lexical_flags") or [])
+                                or "SSRF_BLOCKED_REDIRECT" in (u.get("lexical_flags") or [])
+                                or ((u.get("live_metadata") or {}).get("fetch_status") == "SSRF_BLOCKED")
+                            )
+                        )
+                    )
+                    score_alignment_applied = True
+                    score_alignment_note = (
+                        f"Redirect target was blocked because it resolved to a restricted internal or private network ({ssrf_hosts}); "
+                        "do not open or follow this link."
+                    )
+                    summary_text = score_alignment_note
+                elif has_unverified_apk_download:
+                    apk_items = [
+                        u
+                        for u in url_results
+                        if (
+                            "APK_DOWNLOAD_DETECTED" in (u.get("lexical_flags") or [])
+                            or bool((u.get("live_metadata") or {}).get("is_apk_download"))
+                        )
+                        and not bool(u.get("is_official"))
+                    ]
+                    apk_hosts = ", ".join(
+                        dict.fromkeys(str(u.get("hostname") or u.get("url")) for u in apk_items)
+                    )
+                    apk_names = ", ".join(
+                        dict.fromkeys(
+                            str((u.get("live_metadata") or {}).get("download_filename") or "package.apk")
+                            for u in apk_items
+                        )
+                    )
+                    detected_trap_type = "unverified_apk_download"
+                    score_alignment_applied = True
+                    score_alignment_note = (
+                        f"Destination ({apk_hosts}) delivers an unverified Android .apk download ({apk_names}); "
+                        "do not download or install APK files from unverified links."
+                    )
+                    summary_text = score_alignment_note
             elif all(c == "BENIGN" for c in classes):
                 scam_probability = round(min(max_u_prob, 0.08), 4)
                 url_classification = "BENIGN"
@@ -1895,6 +3421,36 @@ class UrlMatterClassifier:
                 detected_trap_type = self.detect_trap_type(
                     normalized_input, scam_probability, url_classification, ev
                 )
+            elif has_official_apk_download and not has_unverified_apk_download and not has_phishing_or_lookalike_flag:
+                apk_items = [
+                    u
+                    for u in url_results
+                    if (
+                        "APK_DOWNLOAD_DETECTED" in (u.get("lexical_flags") or [])
+                        or bool((u.get("live_metadata") or {}).get("is_apk_download"))
+                    )
+                    and bool(u.get("is_official"))
+                ]
+                apk_hosts = ", ".join(
+                    dict.fromkeys(str(u.get("hostname") or u.get("url")) for u in apk_items)
+                )
+                apk_names = ", ".join(
+                    dict.fromkeys(
+                        str((u.get("live_metadata") or {}).get("download_filename") or "package.apk")
+                        for u in apk_items
+                    )
+                )
+                scam_probability = round(min(0.22, max(0.14, max_u_prob)), 4)
+                url_classification = "VERIFY_FIRST"
+                verdict = "VERIFY_FIRST"
+                review_status = "NEEDS_VERIFICATION"
+                detected_trap_type = "official_domain_apk_verify_first"
+                score_alignment_applied = True
+                score_alignment_note = (
+                    f"Link is on verified official HTTPS domain ({apk_hosts}), but it serves an Android .apk download ({apk_names}) "
+                    "and authorized app distribution cannot be verified automatically; verify package authenticity before installing."
+                )
+                summary_text = score_alignment_note
             elif (has_official_ats_portal or has_non_standard_brand or has_likely_careers) and not has_phishing_or_lookalike_flag:
                 scam_probability = round(min(0.20, max(0.12, max_u_prob if max_u_prob > 0 else 0.18)), 4)
                 verdict = "VERIFY_FIRST"
@@ -1929,39 +3485,101 @@ class UrlMatterClassifier:
                     item.get("reputation") in {"KNOWN_EVENT_PLATFORM", "ATS_HOSTED_PORTAL", "OFFICIAL_PLATFORM_LINK"}
                     for item in url_results
                 )
-                if known_plat:
-                    scam_probability = round(min(0.20, max(0.12, max_u_prob)), 4)
-                    score_alignment_note = (
-                        "Known platform host evaluated (no malicious threat-intel hits); verify organizer listing directly before paying fees or sharing data."
-                    )
-                else:
-                    scam_probability = round(min(0.35, max(0.22, max_u_prob)), 4)
-                url_classification = "UNKNOWN"
-                verdict = "UNKNOWN"
-                review_status = "NEEDS_VERIFICATION"
-                detected_trap_type = self.detect_trap_type(
-                    normalized_input, scam_probability, url_classification, ev
+                is_gift_bonus_link = (
+                    not known_plat
+                    and int(ev.get("non_url_word_count", 0) or 0) >= 2
+                    and bool(_FESTIVAL_OR_BONUS_LINK_CTX_RE.search(normalized_input))
                 )
+                if is_gift_bonus_link:
+                    hosts = ", ".join(
+                        dict.fromkeys(str(u.get("hostname") or u.get("url")) for u in url_results)
+                    )
+                    scam_probability = round(min(0.38, max(0.24, max_u_prob)), 4)
+                    url_classification = "UNKNOWN"
+                    verdict = "NEEDS_CONTEXT"
+                    review_status = "NEEDS_VERIFICATION"
+                    detected_trap_type = "unverified_gift_or_bonus_link"
+                    score_alignment_applied = True
+                    score_alignment_note = (
+                        f"Link targets an unverified external domain ({hosts}) in a festival gift, voucher, or payroll bonus context; "
+                        "independently verify both sender identity and destination on the official company HR portal or brand app before opening."
+                    )
+                    summary_text = score_alignment_note
+                else:
+                    if known_plat:
+                        scam_probability = round(min(0.20, max(0.12, max_u_prob)), 4)
+                        score_alignment_note = (
+                            "Known platform host evaluated (no malicious threat-intel hits); verify organizer listing directly before paying fees or sharing data."
+                        )
+                    else:
+                        scam_probability = round(min(0.35, max(0.22, max_u_prob)), 4)
+                    url_classification = "UNKNOWN"
+                    verdict = "UNKNOWN"
+                    review_status = "NEEDS_VERIFICATION"
+                    detected_trap_type = self.detect_trap_type(
+                        normalized_input, scam_probability, url_classification, ev
+                    )
         else:
             max_url_prob = max((float(u["scam_probability"]) for u in url_results), default=0.0)
             url_classes = [str(u["url_classification"]) for u in url_results]
 
             has_active_cred_or_pin = bool(ev["cred_hits"] or ev["otp_hits"] or ev["upi_pin_hits"])
+            has_authority_extortion = bool(
+                ev.get("special_hits", {}).get("extortion")
+                or (ev.get("authority_hits") and (ev.get("payment_hits") or ev.get("suspension_hits")))
+            )
             has_ambiguous_cred = bool(ev.get("ambiguous_cred_mentions"))
             has_threat_combo = bool(ev["suspension_hits"] or ev["urgency_hits"])
             has_payment_or_coercion = bool(ev["payment_hits"] or ev["special_hits"])
+            only_reward_bait = set((ev.get("special_hits") or {}).keys()) == {"reward_bait"}
+            has_unverified_or_shortener_url = bool(ev.get("shortener_urls")) or any(
+                not u.get("is_official") for u in url_results
+            )
+            has_reward_supporting_context = bool(
+                has_active_cred_or_pin
+                or ev["payment_hits"]
+                or ev.get("informal_payment_hits")
+                or has_threat_combo
+                or ev.get("brand_hits")
+                or has_unverified_or_shortener_url
+                or (
+                    matter_prob >= 0.70
+                    and bool(
+                        re.search(
+                            r"\b(?:congratulations|congrats|you(?:'ve|\s+have)?\s+won|lucky\s+draws?|worth\s+(?:rs\.?|inr|₹)\s*\d+)\b",
+                            normalized_input,
+                            re.IGNORECASE,
+                        )
+                    )
+                )
+            )
             no_risk_hits = (
                 not has_active_cred_or_pin
                 and not has_ambiguous_cred
                 and not has_threat_combo
                 and not has_payment_or_coercion
+                and not ev.get("informal_payment_hits")
+                and not has_ssrf_blocked
+                and not has_unverified_apk_download
+                and not has_official_apk_download
                 and "MALICIOUS" not in url_classes
                 and "SUSPICIOUS" not in url_classes
+            )
+            unverified_gift_or_bonus_link_ctx = bool(
+                url_results
+                and not all_urls_official
+                and not has_official_ats_portal
+                and not has_likely_careers
+                and not has_non_standard_brand
+                and not has_phishing_or_lookalike_flag
+                and no_risk_hits
+                and _FESTIVAL_OR_BONUS_LINK_CTX_RE.search(normalized_input)
             )
             no_confirmed_threat_and_no_malicious_url = (
                 not has_active_cred_or_pin
                 and not has_threat_combo
                 and not has_payment_or_coercion
+                and not ev.get("informal_payment_hits")
                 and "MALICIOUS" not in url_classes
             )
             ats_verified_no_scam_intent = (
@@ -1975,12 +3593,33 @@ class UrlMatterClassifier:
                 and not has_ambiguous_cred
                 and not ev["suspension_hits"]
                 and not has_payment_or_coercion
+                and not ev.get("informal_payment_hits")
                 and "MALICIOUS" not in url_classes
                 and "SUSPICIOUS" not in url_classes
                 and (not url_results or all_urls_official)
             )
 
-            if (ev["has_safety_warning"] or ev["transactional_phrases"]) and no_risk_hits and (
+            if verified_institutional_payment:
+                ev["payment_context"] = "VERIFIED_INSTITUTIONAL"
+                scam_probability = round(min(max_url_prob + 0.04, 0.12), 4)
+                url_classification = "BENIGN"
+                verdict = "SAFE"
+                detected_trap_type = "safe_official_resource"
+                hosts = ", ".join(
+                    dict.fromkeys(str(u.get("hostname") or u.get("url")) for u in url_results)
+                )
+                summary_text = (
+                    f"Verified official institutional fee notice linked to HTTPS academic portal ({hosts}) with zero coercion or credential-theft indicators."
+                )
+            elif (
+                ev["has_safety_warning"]
+                or ev["transactional_phrases"]
+                or ev.get("negated_fee_disclaimers")
+                or ev.get("fee_awareness_phrases")
+                or ev.get("protective_fee_warnings")
+                or ev.get("benign_institutional_announcement")
+                or ev.get("benign_festival_or_hr_notice")
+            ) and no_risk_hits and (
                 not url_results or all(c == "BENIGN" for c in url_classes)
             ):
                 scam_probability = round(min(matter_prob, 0.14), 4)
@@ -1989,7 +3628,12 @@ class UrlMatterClassifier:
                 detected_trap_type = self.detect_trap_type(
                     normalized_input, scam_probability, url_classification, ev
                 )
-            elif "MALICIOUS" in url_classes or has_active_cred_or_pin:
+            elif (
+                "MALICIOUS" in url_classes
+                or has_active_cred_or_pin
+                or has_authority_extortion
+                or (has_unverified_apk_download and bool(ev.get("brand_hits")))
+            ):
                 combined = max(matter_prob, max_url_prob, 0.84)
                 scam_probability = round(min(0.9999, combined), 4)
                 url_classification = "MALICIOUS"
@@ -1997,6 +3641,93 @@ class UrlMatterClassifier:
                 detected_trap_type = self.detect_trap_type(
                     normalized_input, scam_probability, url_classification, ev
                 )
+            elif (
+                job_payment_demand
+                or is_high_risk_course_trap
+                or has_bank_or_brand_payment
+                or (ev["payment_hits"] and ev.get("informal_payment_hits"))
+            ):
+                combined = max(matter_prob, max_url_prob, 0.84 if (job_payment_demand or has_bank_or_brand_payment) else 0.82)
+                scam_probability = round(min(0.9999, combined), 4)
+                url_classification = "MALICIOUS"
+                verdict = "SCAM_TRAP"
+                detected_trap_type = self.detect_trap_type(
+                    normalized_input, scam_probability, url_classification, ev
+                )
+            elif is_suspicious_course_demand:
+                scam_probability = round(
+                    max(0.54, min(0.76, max(matter_prob, max_url_prob, 0.58))),
+                    4,
+                )
+                url_classification = "SUSPICIOUS"
+                verdict = "SUSPICIOUS"
+                review_status = "NEEDS_VERIFICATION"
+                detected_trap_type = "paid_course_certificate_trap"
+                summary_text = (
+                    "Suspicious course-registration or training fee demand without verified official institutional portal backing; verify independently before paying."
+                )
+            elif (
+                ev.get("informal_payment_hits")
+                and not ev["payment_hits"]
+                and not has_active_cred_or_pin
+                and not job_payment_demand
+                and not ev["special_hits"]
+                and not ev["suspension_hits"]
+                and "MALICIOUS" not in url_classes
+            ):
+                ev["payment_context"] = "UNVERIFIED_PAYMENT"
+                scam_probability = round(
+                    max(0.42, min(0.58, max(matter_prob * 0.55, max_url_prob, 0.48))),
+                    4,
+                )
+                url_classification = "SUSPICIOUS"
+                verdict = "SUSPICIOUS"
+                review_status = "NEEDS_VERIFICATION"
+                detected_trap_type = "informal_payment_channel_review"
+                channels = ", ".join(ev["informal_payment_hits"][:2])
+                score_alignment_note = (
+                    f"Informal payment channel reference ({channels}) detected without a specified fee amount or verified official domain; verify recipient authenticity before sending money."
+                )
+                summary_text = score_alignment_note
+            elif (
+                ev["payment_hits"]
+                and not verified_institutional_payment
+                and not has_coercive_urgency
+                and not ev["suspension_hits"]
+                and not ev["special_hits"]
+                and "SUSPICIOUS" not in url_classes
+                and not has_phishing_or_lookalike_flag
+            ):
+                ev["payment_context"] = "UNVERIFIED_PAYMENT"
+                scam_probability = round(
+                    max(0.28, min(0.44, max(matter_prob * 0.50, max_url_prob))),
+                    4,
+                )
+                url_classification = (
+                    "NO_URL"
+                    if not url_results
+                    else ("BENIGN" if all_urls_official else "UNKNOWN")
+                )
+                verdict = "NEEDS_CONTEXT"
+                review_status = "NEEDS_VERIFICATION"
+                score_alignment_applied = True
+                detected_trap_type = "unverified_payment_context"
+                if not url_results:
+                    score_alignment_note = (
+                        "Missing official institutional URL or verified sender proof: payment request mentions a fee or institution without a verified official portal link; confirm directly with the college or organization before paying."
+                    )
+                elif all_urls_official:
+                    score_alignment_note = (
+                        "Missing institutional fee-notice verification: payment request references a fee without confirmed institutional notice proof; confirm inside the official portal before proceeding."
+                    )
+                else:
+                    hosts = ", ".join(
+                        dict.fromkeys(str(u.get("hostname") or u.get("url")) for u in url_results)
+                    )
+                    score_alignment_note = (
+                        f"Missing official domain verification: payment request links to an unverified domain ({hosts}) without official institutional proof; verify ownership directly on the official website before paying."
+                    )
+                summary_text = score_alignment_note
             elif standalone_urgency_only:
                 scam_probability = round(max(0.32, min(0.46, matter_prob * 0.48)), 4)
                 verdict = "VERIFY_FIRST"
@@ -2069,13 +3800,19 @@ class UrlMatterClassifier:
                     summary_text = score_alignment_note
                 else:
                     scam_probability = round(min(0.35, max(0.18, matter_prob if matter_prob < 0.38 else 0.30)), 4)
-                    url_classification = "UNKNOWN"
+                    url_classification = "NO_URL" if not url_results else "UNKNOWN"
                     verdict = "UNKNOWN"
                     review_status = "NEEDS_VERIFICATION"
-                    detected_trap_type = self.detect_trap_type(
-                        normalized_input, scam_probability, url_classification, ev
+                    detected_trap_type = (
+                        "ambiguous_credential_mention"
+                        if not url_results
+                        else self.detect_trap_type(
+                            normalized_input, scam_probability, url_classification, ev
+                        )
                     )
-            elif has_payment_or_coercion and (has_threat_combo or matter_prob >= 0.50):
+            elif has_payment_or_coercion and (has_threat_combo or matter_prob >= 0.50) and (
+                not only_reward_bait or has_reward_supporting_context
+            ):
                 combined = max(matter_prob, max_url_prob, 0.78)
                 scam_probability = round(min(0.9999, combined), 4)
                 url_classification = "MALICIOUS"
@@ -2083,6 +3820,142 @@ class UrlMatterClassifier:
                 detected_trap_type = self.detect_trap_type(
                     normalized_input, scam_probability, url_classification, ev
                 )
+            elif only_reward_bait and not has_reward_supporting_context:
+                scam_probability = round(min(0.45, max(0.24, matter_prob * 0.52)), 4)
+                url_classification = "NO_URL"
+                verdict = "VERIFY_FIRST"
+                review_status = "NEEDS_VERIFICATION"
+                detected_trap_type = "unconfirmed_ml_review"
+                score_alignment_applied = True
+                score_alignment_note = (
+                    "Promotional reward or coupon wording was detected without suspicious URLs, brand impersonation, "
+                    "credential requests, or payment demands; verify directly inside the official app."
+                )
+                summary_text = score_alignment_note
+            elif unverified_gift_or_bonus_link_ctx:
+                hosts = ", ".join(
+                    dict.fromkeys(str(u.get("hostname") or u.get("url")) for u in url_results)
+                )
+                scam_probability = round(
+                    max(0.24, min(0.38, max(matter_prob * 0.45, max_url_prob, 0.26))),
+                    4,
+                )
+                url_classification = "UNKNOWN"
+                verdict = "NEEDS_CONTEXT"
+                review_status = "NEEDS_VERIFICATION"
+                detected_trap_type = "unverified_gift_or_bonus_link"
+                score_alignment_applied = True
+                score_alignment_note = (
+                    f"No explicit credential, OTP, PIN, payment, or claim-bait coercion was detected, but the link targets an unverified external domain ({hosts}) in a festival gift, voucher, or payroll bonus context; "
+                    "independently verify both sender identity and destination on the official company HR portal or brand app before opening."
+                )
+                summary_text = score_alignment_note
+            elif has_ssrf_blocked:
+                scam_probability = round(max(0.38, min(0.56, max(max_url_prob, 0.48))), 4)
+                url_classification = "SUSPICIOUS"
+                verdict = "SUSPICIOUS"
+                review_status = "NEEDS_VERIFICATION"
+                detected_trap_type = "unencrypted_auth_or_structural_caution"
+                ssrf_hosts = ", ".join(
+                    dict.fromkeys(
+                        str(
+                            (u.get("live_metadata") or {}).get("final_domain")
+                            or u.get("hostname")
+                            or u.get("url")
+                        )
+                        for u in url_results
+                        if (
+                            "SSRF_BLOCKED" in (u.get("lexical_flags") or [])
+                            or "SSRF_BLOCKED_REDIRECT" in (u.get("lexical_flags") or [])
+                            or ((u.get("live_metadata") or {}).get("fetch_status") == "SSRF_BLOCKED")
+                        )
+                    )
+                )
+                score_alignment_applied = True
+                score_alignment_note = (
+                    f"Redirect target was blocked because it resolved to a restricted internal or private network ({ssrf_hosts}); "
+                    "do not open or follow this link."
+                )
+                summary_text = score_alignment_note
+            elif has_unverified_apk_download:
+                apk_items = [
+                    u
+                    for u in url_results
+                    if (
+                        "APK_DOWNLOAD_DETECTED" in (u.get("lexical_flags") or [])
+                        or bool((u.get("live_metadata") or {}).get("is_apk_download"))
+                    )
+                    and not bool(u.get("is_official"))
+                ]
+                apk_hosts = ", ".join(
+                    dict.fromkeys(str(u.get("hostname") or u.get("url")) for u in apk_items)
+                )
+                apk_names = ", ".join(
+                    dict.fromkeys(
+                        str((u.get("live_metadata") or {}).get("download_filename") or "package.apk")
+                        for u in apk_items
+                    )
+                )
+                scam_probability = round(max(0.38, min(0.56, max(max_url_prob, 0.50))), 4)
+                url_classification = "SUSPICIOUS"
+                verdict = "SUSPICIOUS"
+                review_status = "NEEDS_VERIFICATION"
+                detected_trap_type = "unverified_apk_download"
+                score_alignment_applied = True
+                score_alignment_note = (
+                    f"Destination ({apk_hosts}) delivers an unverified Android .apk download ({apk_names}); "
+                    "do not download or install APK files from unverified links."
+                )
+                summary_text = score_alignment_note
+            elif has_official_apk_download:
+                apk_items = [
+                    u
+                    for u in url_results
+                    if (
+                        "APK_DOWNLOAD_DETECTED" in (u.get("lexical_flags") or [])
+                        or bool((u.get("live_metadata") or {}).get("is_apk_download"))
+                    )
+                    and bool(u.get("is_official"))
+                ]
+                apk_hosts = ", ".join(
+                    dict.fromkeys(str(u.get("hostname") or u.get("url")) for u in apk_items)
+                )
+                apk_names = ", ".join(
+                    dict.fromkeys(
+                        str((u.get("live_metadata") or {}).get("download_filename") or "package.apk")
+                        for u in apk_items
+                    )
+                )
+                scam_probability = round(min(0.22, max(0.14, max_url_prob)), 4)
+                url_classification = "VERIFY_FIRST"
+                verdict = "VERIFY_FIRST"
+                review_status = "NEEDS_VERIFICATION"
+                detected_trap_type = "official_domain_apk_verify_first"
+                score_alignment_applied = True
+                score_alignment_note = (
+                    f"Link is on verified official HTTPS domain ({apk_hosts}), but it serves an Android .apk download ({apk_names}) "
+                    "and authorized app distribution cannot be verified automatically; verify package authenticity before installing."
+                )
+                summary_text = score_alignment_note
+            elif has_html_client_redirect_only:
+                redir_hosts = ", ".join(
+                    dict.fromkeys(
+                        str(u.get("hostname") or u.get("url"))
+                        for u in url_results
+                        if "HTML_CLIENT_REDIRECT" in (u.get("lexical_flags") or [])
+                    )
+                )
+                scam_probability = round(max(0.42, min(0.58, max(max_url_prob, 0.50))), 4)
+                url_classification = "SUSPICIOUS"
+                verdict = "SUSPICIOUS"
+                review_status = "NEEDS_VERIFICATION"
+                detected_trap_type = "unencrypted_auth_or_structural_caution"
+                score_alignment_applied = True
+                score_alignment_note = (
+                    f"Destination page on {redir_hosts} triggers an automatic client-side redirect; "
+                    "verify the target destination before opening."
+                )
+                summary_text = score_alignment_note
             elif no_confirmed_threat_and_no_malicious_url and (
                 matter_prob >= 0.38 or "UNKNOWN" in url_classes or "SUSPICIOUS" in url_classes
             ):
@@ -2160,8 +4033,14 @@ class UrlMatterClassifier:
                         scam_probability = round(max(0.24, min(0.36, max(matter_prob, max_url_prob))), 4)
                         url_classification = "UNKNOWN"
                         verdict = "UNKNOWN"
+                        has_ats_or_known_plat = any(
+                            u.get("reputation") in {"ATS_HOSTED_PORTAL", "KNOWN_EVENT_PLATFORM", "OFFICIAL_PLATFORM_LINK"}
+                            for u in url_results
+                        )
                         score_alignment_note = (
                             "No core credential/payment/threat indicators were detected; external ATS or platform link requires sender verification (NEEDS_VERIFICATION)."
+                            if has_ats_or_known_plat
+                            else "No core credential/payment/threat indicators were detected; external domain ownership and sender identity require independent verification (NEEDS_VERIFICATION)."
                         )
                         review_status = "NEEDS_VERIFICATION"
                         detected_trap_type = self.detect_trap_type(
@@ -2213,13 +4092,18 @@ class UrlMatterClassifier:
                     if u_item.get("reputation") in {"INSUFFICIENT_REPUTATION_DATA", "UNVERIFIED_EXTERNAL_DOMAIN"}:
                         u_item["reputation"] = "USER_TRAINED_SAFE"
                     if isinstance(u_item.get("destination_preview"), dict):
-                        u_item["destination_preview"]["open_safety"] = "SAFE_TO_OPEN"
+                        is_apk_item = bool(
+                            (u_item.get("live_metadata") or {}).get("is_apk_download")
+                        )
+                        u_item["destination_preview"]["open_safety"] = (
+                            "VERIFY_FIRST" if is_apk_item else "SAFE_TO_OPEN"
+                        )
             if url_meta.get("lexical_flags"):
                 url_meta["lexical_flags"] = [
                     "USER_TRAINED_SAFE" if f == "INSUFFICIENT_REPUTATION_DATA" else f
                     for f in url_meta["lexical_flags"]
                 ]
-        elif verdict in {"VERIFY_FIRST", "UNKNOWN"}:
+        elif verdict in {"VERIFY_FIRST", "UNKNOWN", "NEEDS_CONTEXT"}:
             for u_item in url_results:
                 if u_item.get("url_classification") == "MALICIOUS":
                     u_item["url_classification"] = "UNKNOWN"
@@ -2242,13 +4126,16 @@ class UrlMatterClassifier:
             score_alignment_note=score_alignment_note,
         )
         if summary_text:
-            grounded["reality_check"] = f"{summary_text} {score_alignment_note}".strip()
+            grounded["reality_check"] = _combine_distinct_explanations(
+                summary_text, score_alignment_note
+            )
         recommendations = build_url_matter_recommendations(
             verdict=verdict,
             url_analyses=url_results,
             has_active_cred_or_pin=bool(ev["cred_hits"] or ev["otp_hits"] or ev["upi_pin_hits"]),
             has_payment_or_coercion=bool(ev["payment_hits"] or ev["special_hits"]),
             has_threat_combo=bool(ev["suspension_hits"] or ev["urgency_hits"]),
+            trap_type=detected_trap_type,
         )
         learned_tokens = self._extract_learned_signals(normalized_input, scam_probability)
         top_signals = grounded["highlighted_phrases"] or learned_tokens
@@ -2256,16 +4143,30 @@ class UrlMatterClassifier:
         resolved_url_status = "NO_URL" if not url_results else url_classification
         if resolved_url_status == "NO_URL" and detected_trap_type == "lookalike_redirect_phishing":
             detected_trap_type = "otp_credential_scam"
+        if verdict == "SAFE" and detected_trap_type in SCAM_TRAP_TYPES and not (
+            user_match and user_match.get("matched")
+        ):
+            detected_trap_type = "safe_official_resource"
+        reason_codes = _build_evidence_reason_codes(
+            verdict=verdict,
+            url_classification=url_classification,
+            trap_type=detected_trap_type,
+            ev=ev,
+            evidence_map=grounded["evidence"],
+            url_results=url_results,
+        )
         return {
             "verdict": verdict,
-            "risk_level": "LOW_RISK" if verdict in {"SAFE", "VERIFY_FIRST"} else ("HIGH_RISK" if verdict == "SCAM_TRAP" else verdict),
+            "risk_level": "LOW_RISK" if verdict in {"SAFE", "VERIFY_FIRST"} else ("NEEDS_CONTEXT" if verdict == "NEEDS_CONTEXT" else ("HIGH_RISK" if verdict == "SCAM_TRAP" else verdict)),
             "review_status": review_status,
             "score_alignment_applied": score_alignment_applied,
+            "score_alignment_note": score_alignment_note,
             "url_classification": url_classification,
             "url_status": resolved_url_status,
             "scam_probability": scam_probability,
             "matter_probability": round(matter_prob, 4),
             "detected_trap_type": detected_trap_type,
+            "reason_codes": reason_codes,
             "summary": summary_text or grounded["reality_check"],
             "top_learned_signals": top_signals,
             **grounded,
@@ -2351,50 +4252,53 @@ def train_on_url_matter_feedback(
             normalized_text, scam_probability=0.95
         )
 
-    rows = _load_dataset_rows()
-    norm_key = normalized_text.lower()
-    sample_added = False
-    sample_updated = False
-    resolved_modality = (modality or "").strip() or None
+    with _TRAINING_LOCK:
+        rows = _load_dataset_rows()
+        orig_rows = [dict(r) for r in rows]
+        norm_key = normalized_text.lower()
+        sample_added = False
+        sample_updated = False
+        resolved_modality = (modality or "").strip() or None
 
-    for row in rows:
-        existing_key = normalize_matter_payload(str(row.get("text", ""))).lower()
-        if existing_key == norm_key:
-            row["text"] = normalized_text
-            row["label"] = numeric_label
-            row["trap_type"] = resolved_trap
-            row["source"] = "user_feedback"
+        for row in rows:
+            existing_key = normalize_matter_payload(str(row.get("text", ""))).lower()
+            if existing_key == norm_key:
+                row["text"] = normalized_text
+                row["label"] = numeric_label
+                row["trap_type"] = resolved_trap
+                row["source"] = "user_feedback"
+                if resolved_modality:
+                    row["modality"] = resolved_modality
+                if clean_sha:
+                    row["sha256"] = clean_sha
+                sample_updated = True
+                break
+
+        if not sample_updated:
+            new_row: Dict[str, Any] = {
+                "text": normalized_text,
+                "label": numeric_label,
+                "trap_type": resolved_trap,
+                "source": "user_feedback",
+            }
             if resolved_modality:
-                row["modality"] = resolved_modality
+                new_row["modality"] = resolved_modality
             if clean_sha:
-                row["sha256"] = clean_sha
-            sample_updated = True
-            break
+                new_row["sha256"] = clean_sha
+            rows.append(new_row)
+            sample_added = True
 
-    if not sample_updated:
-        new_row: Dict[str, Any] = {
-            "text": normalized_text,
-            "label": numeric_label,
-            "trap_type": resolved_trap,
-            "source": "user_feedback",
-        }
-        if resolved_modality:
-            new_row["modality"] = resolved_modality
-        if clean_sha:
-            new_row["sha256"] = clean_sha
-        rows.append(new_row)
-        sample_added = True
-
-    DATA_PATH.parent.mkdir(parents=True, exist_ok=True)
-    with DATA_PATH.open("w", encoding="utf-8") as f:
-        json.dump(rows, f, indent=2, ensure_ascii=False)
-
-    prev_total = int(url_matter_classifier.get_stats().get("total_samples") or len(rows))
-    prev_model_version = str(
-        url_matter_classifier.get_stats().get("model_version") or "url-matter-ml-v3"
-    )
-    metrics = train_and_save_url_matter_model()
-    url_matter_classifier.reload()
+        prev_total = int(url_matter_classifier.get_stats().get("total_samples") or len(orig_rows))
+        prev_model_version = str(
+            url_matter_classifier.get_stats().get("model_version") or "url-matter-ml-v3"
+        )
+        _atomic_write_json(DATA_PATH, rows)
+        try:
+            metrics = train_and_save_url_matter_model()
+            url_matter_classifier.reload()
+        except Exception:
+            _atomic_write_json(DATA_PATH, orig_rows)
+            raise
 
     # Immediately invalidate URL caches for all URLs present in the trained sample
     cache_targets = list(extract_embedded_urls(normalized_text))

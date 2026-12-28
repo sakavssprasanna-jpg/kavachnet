@@ -45,6 +45,7 @@ SUSPICIOUS_UPI_TERMS = (
     "olx",
     "army",
 )
+MAX_DECODE_PIXELS = 24_000_000
 
 
 class VisionElaEngine:
@@ -121,14 +122,55 @@ class VisionElaEngine:
         }
         return out_buf.getvalue(), meta
 
+    @staticmethod
+    def _validate_pixel_limit(
+        image_bytes: bytes, max_pixels: int = MAX_DECODE_PIXELS
+    ) -> None:
+        """Checks image header dimensions before full pixel decoding; ignores malformed headers safely."""
+        if not image_bytes or Image is None:
+            return
+        try:
+            with Image.open(io.BytesIO(image_bytes)) as hdr_img:
+                w, h = hdr_img.size
+        except Exception as exc:
+            bomb_cls = getattr(Image, "DecompressionBombError", None)
+            if bomb_cls is not None and isinstance(exc, bomb_cls):
+                raise ValueError(
+                    f"Image pixel dimensions exceed the {max_pixels:,} pixel (24MP) limit."
+                ) from exc
+            return
+        if int(w) * int(h) > max_pixels:
+            raise ValueError(
+                f"Image resolution ({w}x{h}) exceeds the {max_pixels:,} pixel (24MP) limit."
+            )
+
     def _compute_ela(
-        self, image_bytes: bytes
+        self, image_bytes: bytes, include_visuals: bool = True
     ) -> Tuple[float, float, str, List[Dict[str, Any]], Any]:
         """Runs Pillow + OpenCV ELA and returns score, prob, heatmap b64, hotspots, bgr image."""
-        if Image is None or ImageChops is None or np is None or cv2 is None:
+        if Image is None or ImageChops is None or np is None or cv2 is None or not image_bytes:
             return 0.0, 0.0, "", [], None
 
-        orig_rgb = Image.open(io.BytesIO(image_bytes)).convert("RGB")
+        self._validate_pixel_limit(image_bytes, max_pixels=MAX_DECODE_PIXELS)
+
+        try:
+            with Image.open(io.BytesIO(image_bytes)) as src_img:
+                w_hdr, h_hdr = src_img.size
+                if int(w_hdr) * int(h_hdr) > MAX_DECODE_PIXELS:
+                    raise ValueError(
+                        f"Image resolution ({w_hdr}x{h_hdr}) exceeds the {MAX_DECODE_PIXELS:,} pixel (24MP) limit."
+                    )
+                orig_rgb = src_img.convert("RGB")
+        except ValueError:
+            raise
+        except Exception as exc:
+            bomb_cls = getattr(Image, "DecompressionBombError", None)
+            if bomb_cls is not None and isinstance(exc, bomb_cls):
+                raise ValueError(
+                    f"Image pixel dimensions exceed the {MAX_DECODE_PIXELS:,} pixel (24MP) limit."
+                ) from exc
+            return 0.0, 0.0, "", [], None
+
         # Normalize oversized photos cleanly for fast heatmap generation
         max_dim = 960
         if max(orig_rgb.size) > max_dim:
@@ -177,12 +219,6 @@ class VisionElaEngine:
         ela_anomaly_score = round(min(99.0, max(4.0, raw_ela_score)), 1)
         tampering_prob = round(min(0.99, max(0.04, ela_anomaly_score / 100.0)), 4)
 
-        # Amplify residual map and render COLORMAP_JET heatmap
-        scale = max(12.0, min(28.0, 235.0 / max(8.0, p99_err)))
-        amplified = np.clip(max_err * scale, 0, 255).astype(np.uint8)
-        heatmap_bgr = cv2.applyColorMap(amplified, cv2.COLORMAP_JET)
-        heatmap_b64 = self._encode_png_base64(heatmap_bgr, is_bgr=True)
-
         # Extract top 3 localized hotspot regions when anomaly is notable
         tamper_regions: List[Dict[str, Any]] = []
         if ela_anomaly_score >= 45.0 and block_means:
@@ -202,7 +238,16 @@ class VisionElaEngine:
                     }
                 )
 
-        orig_bgr = cv2.cvtColor(np.asarray(orig_rgb), cv2.COLOR_RGB2BGR)
+        heatmap_b64 = ""
+        orig_bgr: Any = None
+        if include_visuals:
+            # Amplify residual map and render COLORMAP_JET heatmap
+            scale = max(12.0, min(28.0, 235.0 / max(8.0, p99_err)))
+            amplified = np.clip(max_err * scale, 0, 255).astype(np.uint8)
+            heatmap_bgr = cv2.applyColorMap(amplified, cv2.COLORMAP_JET)
+            heatmap_b64 = self._encode_png_base64(heatmap_bgr, is_bgr=True)
+            orig_bgr = cv2.cvtColor(np.asarray(orig_rgb), cv2.COLOR_RGB2BGR)
+
         return ela_anomaly_score, tampering_prob, heatmap_b64, tamper_regions, orig_bgr
 
     def _inspect_qr_and_upi(self, orig_bgr: Any) -> Dict[str, Any]:
@@ -342,7 +387,10 @@ class VisionElaEngine:
                 "risk_score": 91.0 if is_preset else 18.0,
             }
 
-        orig_preview_b64 = base64.b64encode(image_bytes).decode("ascii")
+        self._validate_pixel_limit(image_bytes, max_pixels=MAX_DECODE_PIXELS)
+        orig_preview_b64 = (
+            base64.b64encode(image_bytes).decode("ascii") if is_preset else ""
+        )
         (
             ela_anomaly_score,
             tampering_prob,

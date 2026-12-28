@@ -4,7 +4,12 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
+import shutil
+import tempfile
+import threading
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -17,6 +22,67 @@ LEGACY_DATA_PATH = BACKEND_DIR / "data" / "call_samples.json"
 MODEL_DIR = BACKEND_DIR / "models"
 MODEL_PATH = MODEL_DIR / "call_verdict_model.joblib"
 METRICS_PATH = MODEL_DIR / "call_model_metrics.json"
+_TRAINING_LOCK = threading.RLock()
+
+
+def _safe_replace(src: Path, dst: Path) -> None:
+    last_exc: Optional[Exception] = None
+    for attempt in range(5):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError as exc:
+            last_exc = exc
+            time.sleep(0.05 * (attempt + 1))
+    try:
+        shutil.copy2(src, dst)
+        src.unlink(missing_ok=True)
+    except Exception:
+        if last_exc:
+            raise last_exc
+        raise
+
+
+def _atomic_write_json(target_path: Path, payload: Any) -> None:
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(target_path.parent),
+        prefix=f".{target_path.name}.",
+        suffix=".tmp",
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(payload, f, indent=2, ensure_ascii=False)
+            f.flush()
+            try:
+                os.fsync(f.fileno())
+            except OSError:
+                pass
+        _safe_replace(tmp_path, target_path)
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+
+def _validate_call_candidate(model_path: Path, metrics_path: Path) -> None:
+    import joblib  # type: ignore
+
+    loaded = joblib.load(model_path)
+    if not isinstance(loaded, dict):
+        raise ValueError("Candidate rejected: call model artifact is not a dictionary.")
+    for key in ("pipeline", "fake_trap_labels", "metrics"):
+        if key not in loaded or loaded[key] is None:
+            raise ValueError(f"Candidate rejected: missing required call artifact key '{key}'.")
+    pipeline = loaded["pipeline"]
+    if not hasattr(pipeline, "predict_proba"):
+        raise ValueError("Candidate rejected: call pipeline lacks predict_proba().")
+    classes = set(getattr(pipeline, "classes_", []))
+    if not {0, 1}.issubset(classes):
+        raise ValueError(f"Candidate rejected: expected classes {{0, 1}}, got {sorted(classes)}.")
+    with metrics_path.open("r", encoding="utf-8") as mf:
+        parsed_metrics = json.load(mf)
+    if not isinstance(parsed_metrics, dict) or "model_version" not in parsed_metrics:
+        raise ValueError("Candidate rejected: invalid call metrics JSON.")
 
 FAKE_TRAP_TYPES = (
     "payment_fee_demand",
@@ -93,8 +159,13 @@ _SAFETY_ITEM_PATTERN = (
     r"(?:security\s+deposits?|registration\s+fees?|training\s+fees?|onboarding\s+fees?|"
     r"laptop\s+fees?|kit\s+fees?|slot(?:\s+booking|\s+reservation)?\s+fees?|interview\s+fees?|"
     r"processing\s+fees?|verification\s+(?:fees?|charges?)|caution\s+deposits?|refundable\s+deposits?|"
-    r"upi\s*pins?|atm\s*pins?|mpins?|cvvs?|otps?|qr\s*(?:codes?|scans?)?|"
-    r"screen\s*shar(?:e|ing)|anydesk|teamviewer|rustdesk|"
+    r"upi\s*pins?|atm\s*pins?|mpins?|cvvs?|otps?|(?:(?:net\s*)?banking\s+)?passwords?|qr\s*(?:codes?|scans?)?|"
+    r"screen\s*shar(?:e|ing)|anydesk|teamviewer|rustdesk|quicksupport|quick\s+support|(?:remote\s+)?support\s+codes?|"
+    r"digital\s+arrests?|virtual\s+custody|non[- ]bailable\s+warrants?|arrest\s+warrants?|"
+    r"cbi|police|trai(?:\s+headquarters)?|mumbai\s+cyber\s+crime|cyber\s*crime(?:\s+cell)?|cyber\s*cell|enforcement\s+directorate|ed\s+(?:notice|summons)|customs(?:\s+(?:department|officer|seizure|clearance))?|"
+    r"skype\s+video\s+calls?|video\s+calls?|stay\s+on\s+video\s+calls?|"
+    r"do\s+not\s+disconnect|do\s+not\s+hang\s+up|do\s+not\s+tell\s+anyone|do\s+not\s+inform\s+family|"
+    r"money\s+laundering|narcotics|rbi\s+escrow|escrow\s+verification|escrow\s+accounts?|"
     r"payments?|deposits?|fees?|charges?|money)"
 )
 _SAFETY_ITEM_RE = re.compile(rf"\b{_SAFETY_ITEM_PATTERN}\b", re.IGNORECASE)
@@ -113,18 +184,61 @@ _PRE_NEGATION_LIST_RE = re.compile(
 _POST_NEGATION_LIST_RE = re.compile(
     rf"\b{_SAFETY_ITEM_PATTERN}"
     rf"(?:{_LIST_SEP}{_SAFETY_ITEM_PATTERN})*"
-    rf"\s+(?:is|are|was|were|will\s+be)?\s*(?:not|never)\s+(?:required|requested|needed|asked|charged|mandatory|applicable)\b",
+    rf"\s+(?:(?:adagithe|adigithe)\s+)?(?:(?:is|are|was|were|will\s+be)?\s*(?:not|never)\s+(?:required|requested|needed|asked|charged|mandatory|applicable)|"
+    rf"(?:emi|asalu|assalu|kuda)?\s*(?:ledu|levu|akkarledu|avasarledu|avasaram\s+ledu|cheyakandi|cheyyakandi|cheppakandi|cheppakudadhu|cheppakoodadhu|ivvakandi|ivvakudadhu|pampakandi|pampakudadhu|kattakandi))\b",
     re.IGNORECASE,
 )
 
 _HYPOTHETICAL_OR_WARNING_RE = re.compile(
-    r"\b(?:if\s+(?:anyone|someone|a\s+caller|anybody|they)\s+(?:asks?|requests?|demands?|tells?)|"
-    r"beware\s+of\b|warn(?:ing)?\s+against\b|never\s+(?:share|give|pay|scan|enter)\b|"
-    r"do\s+not\s+(?:share|give|pay|scan|enter)\b|don't\s+(?:share|give|pay|scan|enter)\b)",
+    r"\b(?:if\s+(?:anyone|someone|a\s+caller|anybody|they)\s+(?:asks?|requests?|demands?|tells?|threatens?|claims?|pretends?)|"
+    r"beware\s+of\b|warn(?:ing)?\s+against\b|never\s+(?:share|give|tell|pay|transfer|send|scan|enter|stay|download|install|open|click)\b|"
+    r"do\s+not\s+(?:share|give|tell|pay|transfer|send|scan|enter|stay|download|install|open|click)\b|"
+    r"don't\s+(?:share|give|tell|pay|transfer|send|scan|enter|stay|download|install|open|click)\b|"
+    r"(?:cyber\s+)?awareness(?:\s+(?:reminder|alert|message|notice))?\b|"
+    r"(?:fraudsters?|scammers?|con\s*artists?|cyber\s*criminals?)\s+(?:often\s+|usually\s+|may\s+)?(?:pretend|impersonate|claim|threaten|use|ask|demand|tell)|"
+    r"(?:police|cbi|trai|ed|authority|bank)\s+impersonation\s+is\s+(?:a\s+)?(?:common\s+)?(?:fraud|scam)\b|"
+    r"(?:eppudu|eppatiki)\s+(?:kuda\s+)?(?:adagaru|adagaaru|koraru)\b|"
+    r"(?:evariki|evvariki)\s+(?:ass?alu\s+)?(?:cheppakandi|cheppakudadhu|cheppakoodadhu|ivvakandi|pampakandi)\b|"
+    r"(?:evaraina|evvaraina)\b[^\n.!?;]{0,70}\b(?:adagithe|adigithe)\b[^\n.!?;]{0,40}\b(?:ass?alu\s+)?(?:cheppakandi|cheppakudadhu|cheppakoodadhu|ivvakandi|ivvakudadhu|pampakandi|pampakudadhu|cheyy?akandi|cheyy?akudadhu)\b|"
+    r"(?:open|click|download|install|pay|share|transfer)\s+cheyy?(?:akandi|oddu)\b|"
+    r"(?:scam\s+calls?\s+patla|ilaa?nti\s+(?:scam\s+)?calls?)[^\n.!?;]{0,35}\bjagrathaga\s+undandi\b)",
     re.IGNORECASE,
 )
 
+_TELUGU_SCRIPT_SAFETY_ITEM_RE = re.compile(
+    r"(?:బ్యాంక్\s+వివరాలు|బ్యాంక్\s+వివరాలను|ఖాతా\s+వివరాలు|ఖాతా\s+వివరాలను|వివరాలు|వివరాలను|ఓటీపీ|ఓటిపి|యూపీఐ\s*పిన్|పిన్|పాస్‌వర్డ్|పాస్వర్డ్|డబ్బు|డబ్బులు|ఫీజు|లింక్‌లను|లింకులను|లింకులు|లింక్|ఎనీడెస్క్|క్విక్‌సపోర్ట్|క్విక్\s+సపోర్ట్|టీమ్‌వ్యూవర్|స్క్రీన్\s+షేర్)",
+)
+
+_TELUGU_SCRIPT_WARNING_RE = re.compile(
+    r"(?:ఎవరికీ|ఎవ్వరికీ|ఎవరితోనూ)\s+(?:చెప్పకండి|ఇవ్వకండి|పంపకండి|షేర్\s+చేయకండి|తెలియజేయకండి)"
+    r"|(?:బ్యాంక్\s+(?:వారు|అధికారులు)|పోలీసులు|సీబీఐ)\s+(?:ఎప్పుడూ|ఎప్పటికీ)\s+(?:అడగరు|కోరరు)"
+    r"|(?:సైబర్\s+అవగాహన|మోసగాళ్ళు|స్కామర్లు)[^\n.!?]{0,60}(?:చెప్పకండి|ఇవ్వకండి|పంపకండి|షేర్\s+చేయకండి|నమ్మకండి|ఓపెన్\s+చేయకండి)"
+    r"|(?:ఎవరైనా|ఎవ్వరైనా)[^\n.!?]{0,70}(?:అడిగితే|పంపాలని)[^\n.!?]{0,50}(?:చెప్పకండి|ఇవ్వకండి|పంపకండి|జాగ్రత్తగా\s+ఉండండి)"
+    r"|(?:డబ్బు|డబ్బులు|ఫీజు|ఓటీపీ|ఓటిపి|పిన్|లింక్|బ్యాంక్)[^\n.!?]{0,60}జాగ్రత్తగా\s+ఉండండి"
+    r"|(?:బ్యాంక్|వివరాలు|వివరాలను|ఖాతా|ఓటీపీ|ఓటిపి|పిన్|యూపీఐ|పాస్‌వర్డ్|డబ్బు|లింక్‌లను|లింకులను|లింకులు|లింక్|ఎనీడెస్క్|క్విక్‌సపోర్ట్|క్విక్\s+సపోర్ట్|టీమ్‌వ్యూవర్|స్క్రీన్\s+షేర్)[^\n.!?]{0,45}(?:చెప్పకండి|ఇవ్వకండి|పంపకండి|షేర్\s+చేయకండి|క్లిక్\s+చేయకండి|డౌన్‌లోడ్\s+చేయకండి|ఓపెన్\s+చేయకండి|తెరవకండి|నొక్కకండి|ఇన్‌స్టాల్\s+చేయకండి)",
+)
+
+_HINDI_SCRIPT_SAFETY_ITEM_RE = re.compile(
+    r"(?:बैंक\s+विवरण|खाता\s+विवरण|ओटीपी|यूपीआई\s*पिन|पिन|पासवर्ड|सीवीवी|पैसे|रुपये|शुल्क|संदिग्ध\s+लिंक|लिंक)",
+)
+
+_HINDI_SCRIPT_WARNING_RE = re.compile(
+    r"(?:किसी\s+(?:को|से)\s+(?:भी\s+)?)?(?:ओटीपी|पिन|यूपीआई\s*पिन|पासवर्ड|सीवीवी|विवरण|पैसे|रुपये)[^\n.!?।]{0,45}(?:न\s+(?:बताएं|दें|भेजें|शेयर\s+करें)|मत\s+(?:बताएं|दें|भेजें|शेयर\s+करें)|नहीं\s+(?:मांगता|मांगते|पूछता|पूछते))"
+    r"|(?:संदिग्ध\s+|अनजान\s+)?लिंक[^\n.!?।]{0,40}(?:क्लिक\s+(?:न|मत)\s+करें|ओपन\s+(?:न|मत)\s+करें|न\s+खोलें|मत\s+खोलें)"
+    r"|(?:बैंक|पुलिस|सीबीआई)[^\n.!?।]{0,45}(?:कभी\s+(?:भी\s+)?)?(?:पिन|ओटीपी|पासवर्ड|पैसे)[^\n.!?।]{0,25}(?:नहीं\s+मांगता|नहीं\s+मांगते|नहीं\s+पूछता)"
+    r"|(?:साइबर\s+जागरूकता|धोखेबाज|स्कैमर)[^\n.!?।]{0,60}(?:न\s+करें|मत\s+करें|बचें|सावधान)",
+)
+
 _PAY_NOTHING_RE = re.compile(r"\b(?:pay|transfer|send)\s+nothing\b", re.IGNORECASE)
+
+_REPORTED_SPEECH_RE = re.compile(
+    r"\b(?:he|she|they|someone|a\s+caller|the\s+caller|the\s+scammer|the\s+fraudster)\s+"
+    r"(?:told|asked|ordered|said\s+to)\s+me\s+['\"“][^'\"”]{3,140}['\"”]"
+    r"(?:[^.!?;]{0,100}\b(?:hung\s+up|disconnected|blocked|reported|refused|ignored|did\s+not\s+share|didn't\s+share)\b[^.!?;]{0,60})?"
+    r"|\b(?:he|she|they|someone|a\s+caller|the\s+caller|the\s+scammer|the\s+fraudster)\s+"
+    r"(?:told|asked|ordered)\s+me\b[^.!?;]{0,120}\b(?:hung\s+up|disconnected|blocked|reported|refused|ignored|did\s+not\s+share|didn't\s+share)\b[^.!?;]{0,60}",
+    re.IGNORECASE,
+)
 
 
 def _strip_negated_safety_phrases(text: str) -> str:
@@ -132,17 +246,31 @@ def _strip_negated_safety_phrases(text: str) -> str:
     cleaned = _PRE_NEGATION_LIST_RE.sub(" safe_negated_policy ", text)
     cleaned = _POST_NEGATION_LIST_RE.sub(" safe_negated_policy ", cleaned)
     cleaned = _PAY_NOTHING_RE.sub(" safe_negated_policy ", cleaned)
+    cleaned = _REPORTED_SPEECH_RE.sub(" safe_negated_policy ", cleaned)
 
     # Handle hypotheticals / safety warnings without touching contrast clauses after 'but/however/except/instead'
     out_parts: List[str] = []
-    for clause in re.split(r"(?<=[.!?])\s+|\n+|;", cleaned):
-        sub_clauses = re.split(r"\b(but|however|except|instead)\b", clause, flags=re.IGNORECASE)
+    for clause in re.split(r"(?<=[.!?।])\s+|\n+|;", cleaned):
+        sub_clauses = re.split(
+            r"\b(but|however|except|instead|kani|kaani)\b|(\s*(?:కానీ|लेकिन|पर|मगर)\s*)",
+            clause,
+            flags=re.IGNORECASE,
+        )
         rebuilt: List[str] = []
         for seg in sub_clauses:
-            if seg.lower() in {"but", "however", "except", "instead"}:
+            if not seg:
+                continue
+            if seg.strip().lower() in {"but", "however", "except", "instead", "kani", "kaani"} or seg.strip() in {"కానీ", "लेकिन", "पर", "मगर"}:
                 rebuilt.append(seg)
-            elif _HYPOTHETICAL_OR_WARNING_RE.search(seg):
-                rebuilt.append(_SAFETY_ITEM_RE.sub(" safe_negated_policy ", seg))
+            elif (
+                _HYPOTHETICAL_OR_WARNING_RE.search(seg)
+                or _TELUGU_SCRIPT_WARNING_RE.search(seg)
+                or _HINDI_SCRIPT_WARNING_RE.search(seg)
+            ):
+                seg_clean = _SAFETY_ITEM_RE.sub(" safe_negated_policy ", seg)
+                seg_clean = _TELUGU_SCRIPT_SAFETY_ITEM_RE.sub(" safe_negated_policy ", seg_clean)
+                seg_clean = _HINDI_SCRIPT_SAFETY_ITEM_RE.sub(" safe_negated_policy ", seg_clean)
+                rebuilt.append(seg_clean)
             else:
                 rebuilt.append(seg)
         out_parts.append("".join(rebuilt))
@@ -152,7 +280,7 @@ def _strip_negated_safety_phrases(text: str) -> str:
 def _find_matching_clauses(clean_text: str, patterns: Tuple[str, ...]) -> List[str]:
     clauses = [
         c.strip()
-        for c in re.split(r"(?<=[.!?])\s+|\n+|;", clean_text)
+        for c in re.split(r"(?<=[.!?।])\s+|\n+|;", clean_text)
         if c.strip()
     ]
     hits: List[str] = []
@@ -251,7 +379,7 @@ def _analyze_intent_and_escalation(clean_text: str) -> Dict[str, Any]:
     lower = clean_text.lower()
     clauses = [
         c.strip()
-        for c in re.split(r"(?<=[.!?])\s+|\n+|;", clean_text)
+        for c in re.split(r"(?<=[.!?।])\s+|\n+|;", clean_text)
         if c.strip()
     ]
     sanitized_lower = _strip_negated_safety_phrases(clean_text).lower()
@@ -430,6 +558,16 @@ def _analyze_intent_and_escalation(clean_text: str) -> Dict[str, Any]:
     ):
         casual_signals.append("Everyday personal, family, or classmate communication")
 
+    awareness_signals: List[str] = []
+    if any(
+        _HYPOTHETICAL_OR_WARNING_RE.search(c)
+        or _TELUGU_SCRIPT_WARNING_RE.search(c)
+        or _HINDI_SCRIPT_WARNING_RE.search(c)
+        or _REPORTED_SPEECH_RE.search(c)
+        for c in clauses
+    ):
+        awareness_signals.append("Fraud-awareness or protective safety warning context")
+
     escalation_triggers: List[Dict[str, Any]] = []
 
     def _add_trigger(kind: str, severity: str, label: str, match: str, ev_clauses: List[str]) -> None:
@@ -477,20 +615,24 @@ def _analyze_intent_and_escalation(clean_text: str) -> Dict[str, Any]:
     fee_match = next((p for p in fee_patterns if p in sanitized_lower), None)
     fee_clauses = _find_matching_clauses(clean_text, fee_patterns)
     if not fee_match:
-        m_pay = re.search(
+        teluglish_pay_patterns = (
+            r"(?:\b(?:rs\.?|inr)|₹)\s*[\d,]{2,8}(?:\s+(?:rupees|rs))?(?:\s+[a-z0-9]+){0,4}\s+(?:pay\s+chey?andi|pay\s+cheyyandi|kattandi|kattali|pampandi|pampinchandi|ivvandi|send\s+chey?andi|transfer\s+chey?andi|cheyyali|cheyali)\b",
+            r"\b(?:registration|slot|seat|offer|internship|job|joining|verification)\s+(?:kosam|koraku|confirm\s+avvalante)\b[^.!?;]{0,45}\b(?:fee|fees|amount|money|payment|deposit|(?:rs\.?|inr|₹)\s*[\d,]{2,8})\b[^.!?;]{0,35}\b(?:pay\s+chey?andi|pay\s+cheyyandi|kattandi|kattali|pampandi|pampinchandi|ivvandi|cheyyali|cheyali)\b",
             r"\b(?:pay|transfer|send|deposit)\s+(?:a\s+)?(?:refundable\s+)?(?:rs\.?|₹|inr|rupees)?\s*[\d,]{2,8}\b",
-            sanitized_lower,
+            r"\b(?:transfer|send|deposit|remit)\s+(?:the\s+)?(?:money|funds?|amount)\s+(?:to\s+(?:this|that|our|an?|the)\s+(?:bank\s+)?account|to\s+upi|immediately|now|urgently)\b",
+            r"(?:రూ\.?|₹)\s*[\d,]{2,8}[^\n.!?]{0,40}(?:పంపండి|చెల్లించండి|ట్రాన్స్‌ఫర్\s+చేయండి|కట్టండి)",
+            r"(?:[\d,]{2,8}\s*(?:रुपये|रुपए|पैसे)|(?:रुपये|रुपए|₹)\s*[\d,]{2,8})[^\n.!?।]{0,35}(?:भेजें|भेजो|ट्रांसफर\s+करें|जमा\s+करें|दें)",
         )
-        if m_pay:
-            fee_match = m_pay.group(0)
-            fee_clauses = [
-                c
-                for c in clauses
-                if re.search(
-                    r"\b(?:pay|transfer|send|deposit)\s+(?:a\s+)?(?:refundable\s+)?(?:rs\.?|₹|inr|rupees)?\s*[\d,]{2,8}\b",
-                    _strip_negated_safety_phrases(c).lower(),
-                )
-            ]
+        for p_pat in teluglish_pay_patterns:
+            m_pay = re.search(p_pat, sanitized_lower)
+            if m_pay:
+                fee_match = m_pay.group(0)
+                fee_clauses = [
+                    c
+                    for c in clauses
+                    if re.search(p_pat, _strip_negated_safety_phrases(c).lower())
+                ]
+                break
     if fee_match:
         _add_trigger(
             "upfront_fee",
@@ -569,8 +711,11 @@ def _analyze_intent_and_escalation(clean_text: str) -> Dict[str, Any]:
     for clause in clauses:
         s_cl = _strip_negated_safety_phrases(clause).lower()
         m_otp = re.search(
-            r"\b(?:share|tell|read\s+out|send|give|provide|enter|confirm|verify)\b[^.!?;]{0,40}\b(?:otp|one-time\s+password|mpin|atm\s*pin|cvv|netbanking\s+password)\b"
-            r"|\b(?:otp|mpin|atm\s*pin|cvv|netbanking\s+password)\b[^.!?;]{0,30}\b(?:now|immediately|call|verify|unblock|activate|cancel)\b",
+            r"\b(?:share|tell|read\s+out|send|give|provide|enter|confirm|verify)\b[^.!?;]{0,40}\b(?:otp|one-time\s+password|mpin|atm\s*pin|cvv|(?:net\s*)?banking\s+password)\b"
+            r"|\b(?:otp|mpin|atm\s*pin|cvv|(?:net\s*)?banking\s+password)\b[^.!?;]{0,30}\b(?:now|immediately|call|verify|unblock|activate|cancel)\b"
+            r"|\b(?:otp|one[- ]time\s+password|mpin|atm\s*pin|upi\s*pin|cvv|(?:net\s*)?banking\s+password)\b[^.!?;]{0,35}(?:\b(?:cheppandi|cheppu|ivvandi|ivvu|pampandi|pampinchandi|pampu|share\s+chey?andi|share\s+cheyyandi|enter\s+chey?andi|send\s+chey?andi)\b|(?:పంపండి|పంపు|చెప్పండి|చెప్పు|ఇవ్వండి|ఇవ్వు|షేర్\s+చేయండి|ఎంటర్\s+చేయండి))"
+            r"|(?:ఓటీపీ|ఓటిపి|పిన్|పాస్‌వర్డ్|పాస్వర్డ్)[^\n.!?;]{0,35}(?:చెప్పండి|చెప్పు|పంపండి|పంపు|ఇవ్వండి|ఇవ్వు|షేర్\s+చేయండి)"
+            r"|(?:(?:\b(?:otp|one[- ]time\s+password|mpin|atm\s*pin|upi\s*pin|cvv|(?:net\s*)?banking\s+password)\b)|ఓటీపీ|ఓటిపి|పిన్|పాస్‌వర్డ్|పాస్వర్డ్|ओटीपी|पिन|पासवर्ड|सीवीवी)[^\n.!?;।]{0,35}(?:बताएं|बताओ|भेजें|भेजो|दें|शेयर\s+करें|डालें)",
             s_cl,
         )
         if m_otp:
@@ -613,19 +758,44 @@ def _analyze_intent_and_escalation(clean_text: str) -> Dict[str, Any]:
         "anydesk",
         "teamviewer",
         "rustdesk",
+        "quicksupport",
+        "quick support",
+        "remote support code",
         "screen share",
         "screen sharing",
         "install the apk",
         "install apk",
+        "ఎనీడెస్క్",
+        "క్విక్‌సపోర్ట్",
+        "క్విక్ సపోర్ట్",
+        "టీమ్‌వ్యూవర్",
+        "రస్ట్‌డెస్క్",
+        "స్క్రీన్ షేర్",
     )
     remote_match = next((p for p in remote_patterns if p in sanitized_lower), None)
+    remote_clauses = _find_matching_clauses(clean_text, remote_patterns) if remote_match else []
+    if not remote_match:
+        m_sup = re.search(
+            r"\b(?:share|tell|give|provide|enter|read\s+out)\b[^.!?;]{0,35}\b(?:\d+-digit\s+)?support\s+code\b",
+            sanitized_lower,
+        )
+        if m_sup:
+            remote_match = m_sup.group(0).strip()
+            remote_clauses = [
+                c
+                for c in clauses
+                if re.search(
+                    r"\b(?:share|tell|give|provide|enter|read\s+out)\b[^.!?;]{0,35}\b(?:\d+-digit\s+)?support\s+code\b",
+                    _strip_negated_safety_phrases(c).lower(),
+                )
+            ]
     if remote_match:
         _add_trigger(
             "remote_access_request",
             "high",
             f"Requests remote screen-sharing tool or unknown APK install ('{remote_match}')",
             remote_match,
-            _find_matching_clauses(clean_text, remote_patterns),
+            remote_clauses,
         )
 
     # 7. Authority Impersonation / Digital Arrest Coercion
@@ -642,15 +812,54 @@ def _analyze_intent_and_escalation(clean_text: str) -> Dict[str, Any]:
         "supreme court investigation",
         "skype video call",
         "virtual custody",
+        "pmla case",
+        "ed notice",
+        "ed summons",
     )
     auth_match = next((p for p in auth_patterns if p in sanitized_lower), None)
+    auth_clauses = _find_matching_clauses(clean_text, auth_patterns) if auth_match else []
+    if not auth_match:
+        contextual_auth_terms = (
+            "enforcement directorate",
+            "customs",
+            "cyber crime",
+            "cyber cell",
+            "police",
+            "సీబీఐ",
+            "పోలీసు",
+            "పోలీస్",
+            "सीबीआई",
+            "पुलिस",
+        )
+        has_coercive_auth_ctx = bool(
+            any(
+                t["kind"] in {"upfront_fee", "otp_credential_request", "upi_pin_qr_trap", "remote_access_request"}
+                for t in escalation_triggers
+            )
+            or re.search(
+                r"\b(?:warrant|arrest|seize|seizure|detained|illegal\s+parcel|narcotics|drugs|laundering|penalty|fine|legal\s+action|clear\s+your\s+name|escrow|fir\b|suspend(?:ed)?|block(?:ed)?)\b"
+                r"|(?:అరెస్ట్|వారెంట్|బ్లాక్|డిజిటల్\s+అరెస్ట్|గिरफ्तारी|गिरफ्तार|वारंट|ब्लाक|ब्लॉक)",
+                sanitized_lower,
+            )
+        )
+        if has_coercive_auth_ctx:
+            auth_match = next(
+                (
+                    p
+                    for p in contextual_auth_terms
+                    if (re.search(rf"\b{re.escape(p)}\b", sanitized_lower) if p.isascii() else p in sanitized_lower)
+                ),
+                None,
+            )
+            if auth_match:
+                auth_clauses = _find_matching_clauses(clean_text, contextual_auth_terms)
     if auth_match:
         _add_trigger(
             "authority_impersonation_coercion",
             "high",
             f"Law-enforcement or telecom impersonation / coercion ('{auth_match}')",
             auth_match,
-            _find_matching_clauses(clean_text, auth_patterns),
+            auth_clauses,
         )
 
     # 8. Artificial Urgency / Secrecy
@@ -668,15 +877,42 @@ def _analyze_intent_and_escalation(clean_text: str) -> Dict[str, Any]:
         "seats closing tonight",
         "last 5 slots",
         "blocked tonight",
+        "account will be blocked",
+        "account will be suspended",
+        "account blocked",
+        "account suspended",
+        "immediate verification",
+        "verify immediately",
+        "urgent verification",
+        "lekapothe seat cancel avuthundi",
+        "seat cancel avuthundi",
+        "offer cancel avuthundi",
+        "account block chestham",
+        "account block avuthundi",
+        "అకౌంట్ బ్లాక్ అవుతుంది",
+        "ఖాతా బ్లాక్ అవుతుంది",
+        "అకౌంట్ బ్లాక్",
+        "ఖాతా బ్లాక్",
+        "ఇమ్మీడియట్లీ వెరిఫై",
+        "వెంటనే వెరిఫై",
     )
     urg_match = next((p for p in urgency_patterns if p in sanitized_lower), None)
+    urg_clauses = _find_matching_clauses(clean_text, urgency_patterns) if urg_match else []
+    if not urg_match and any(
+        t["kind"] in {"upfront_fee", "otp_credential_request", "upi_pin_qr_trap", "authority_impersonation_coercion", "remote_access_request"}
+        for t in escalation_triggers
+    ):
+        te_urg = ("ventane", "ippude")
+        urg_match = next((p for p in te_urg if re.search(rf"\b{p}\b", sanitized_lower)), None)
+        if urg_match:
+            urg_clauses = _find_matching_clauses(clean_text, te_urg)
     if urg_match:
         _add_trigger(
             "artificial_urgency",
             "medium",
             f"Applies artificial urgency or secrecy pressure ('{urg_match}')",
             urg_match,
-            _find_matching_clauses(clean_text, urgency_patterns),
+            urg_clauses,
         )
 
     return {
@@ -685,6 +921,7 @@ def _analyze_intent_and_escalation(clean_text: str) -> Dict[str, Any]:
         "recruitment_evidence": recruitment_evidence,
         "service_signals": service_signals,
         "casual_signals": casual_signals,
+        "awareness_signals": awareness_signals,
         "negated_clauses": negated_clauses,
         "escalation_triggers": escalation_triggers,
     }
@@ -789,6 +1026,8 @@ def _resolve_call_category(
             return "Genuine Interview / Academic Call"
         if trap_type == "genuine_service_call":
             return "Genuine Service / Delivery Call"
+        if intent_info.get("awareness_signals"):
+            return "Fraud-Awareness / Safety Warning"
         return "Genuine Personal / Routine Call"
 
     if verdict == "SUSPICIOUS" and not trigger_kinds:
@@ -822,6 +1061,8 @@ def _build_authentic_signals(
     if not signals:
         signals.extend(intent_info["casual_signals"])
     if not signals:
+        signals.extend(intent_info.get("awareness_signals", []))
+    if not signals:
         if trap_type == "genuine_interview_call":
             signals.append("Standard interview or academic scheduling without coercive triggers")
         elif trap_type == "genuine_service_call":
@@ -846,7 +1087,7 @@ def _build_call_progression(
     """Builds independent 3-stage timeline: Opening Hook -> Core Discussion -> Final Ask / Escalation."""
     clauses = [
         c.strip()
-        for c in re.split(r"(?<=[.!?])\s+|\n+|;", clean_text)
+        for c in re.split(r"(?<=[.!?।])\s+|\n+|;", clean_text)
         if c.strip()
     ]
     if not clauses:
@@ -928,6 +1169,12 @@ def _build_call_progression(
                 "status": "caution",
                 "detail": f"{s2_triggers[0]['label']}: \"{_quote(s2_text)}\"",
             }
+        elif s2_info.get("awareness_signals") or s2_info.get("negated_clauses"):
+            stage2 = {
+                "stage": "Core Discussion",
+                "status": "safe",
+                "detail": f"Protective safety warning without active scam demand: \"{_quote(s2_text)}\"",
+            }
         elif verdict in {"FAKE_CALL", "SUSPICIOUS"}:
             stage2 = {
                 "stage": "Core Discussion",
@@ -968,6 +1215,12 @@ def _build_call_progression(
                 "stage": "Final Ask / Escalation",
                 "status": "unknown",
                 "detail": f"INSUFFICIENT_CONTEXT: Closing line requests contact/follow-up without explicit fee or official verification: \"{_quote(s3_text)}\"",
+            }
+        elif s3_info.get("awareness_signals") or s3_info.get("negated_clauses"):
+            stage3 = {
+                "stage": "Final Ask / Escalation",
+                "status": "safe",
+                "detail": f"Concludes with protective safety advice and zero active demands: \"{_quote(s3_text)}\"",
             }
         elif verdict in {"FAKE_CALL", "SUSPICIOUS"}:
             stage3 = {
@@ -1142,12 +1395,23 @@ def _build_trap_check_questions(
 def _normalize_label(raw: Any) -> int:
     if isinstance(raw, bool):
         return 1 if raw else 0
-    if isinstance(raw, (int, float)):
-        return 1 if int(raw) == 1 else 0
-    s = str(raw or "").strip().lower()
-    if s in {"1", "fake", "fake_call", "fake_scam", "scam", "fraud", "trap"}:
-        return 1
-    return 0
+    if isinstance(raw, int):
+        if raw in (0, 1):
+            return int(raw)
+        raise ValueError(f"Invalid numeric call training label: {raw!r}. Only 0 or 1 is allowed.")
+    if isinstance(raw, float):
+        if raw in (0.0, 1.0):
+            return int(raw)
+        raise ValueError(f"Invalid float call training label: {raw!r}. Only 0 or 1 is allowed.")
+    if isinstance(raw, str):
+        s = raw.strip().lower()
+        if s in {"1", "fake", "fake_call", "fake_scam", "scam", "fraud", "trap", "critical scam", "critical_scam"}:
+            return 1
+        if s in {"0", "real", "real_call", "safe", "legit", "legitimate", "genuine", "genuine_casual_call"}:
+            return 0
+    raise ValueError(
+        f"Unsupported call training label: {raw!r}. Expected 0, 1, REAL_CALL, or FAKE_CALL."
+    )
 
 
 def _verdict_from_probability(prob: float) -> str:
@@ -1398,19 +1662,52 @@ def train_and_save_model() -> Dict[str, Any]:
         "recent_trained_samples": recent_trained_samples,
     }
 
-    MODEL_DIR.mkdir(parents=True, exist_ok=True)
-    artifact = {
-        "pipeline": pipeline,
-        "fake_trap_labels": fake_trap_labels,
-        "fake_archetype_matrix": fake_archetype_matrix,
-        "real_trap_labels": real_trap_labels,
-        "real_archetype_matrix": real_archetype_matrix,
-        "user_feedback_map": user_feedback_map,
-        "metrics": metrics,
-    }
-    joblib.dump(artifact, MODEL_PATH)
-    with METRICS_PATH.open("w", encoding="utf-8") as f:
-        json.dump(metrics, f, indent=2, ensure_ascii=False)
+    with _TRAINING_LOCK:
+        MODEL_DIR.mkdir(parents=True, exist_ok=True)
+        artifact = {
+            "pipeline": pipeline,
+            "fake_trap_labels": fake_trap_labels,
+            "fake_archetype_matrix": fake_archetype_matrix,
+            "real_trap_labels": real_trap_labels,
+            "real_archetype_matrix": real_archetype_matrix,
+            "user_feedback_map": user_feedback_map,
+            "metrics": metrics,
+        }
+        tid = threading.get_ident()
+        tmp_model = MODEL_PATH.with_name(f".{MODEL_PATH.name}.{os.getpid()}.{tid}.tmp")
+        tmp_metrics = METRICS_PATH.with_name(f".{METRICS_PATH.name}.{os.getpid()}.{tid}.tmp")
+        bak_model = MODEL_PATH.with_name(f"{MODEL_PATH.name}.bak")
+        bak_metrics = METRICS_PATH.with_name(f"{METRICS_PATH.name}.bak")
+
+        try:
+            joblib.dump(artifact, tmp_model)
+            with tmp_metrics.open("w", encoding="utf-8") as f:
+                json.dump(metrics, f, indent=2, ensure_ascii=False)
+                f.flush()
+                try:
+                    os.fsync(f.fileno())
+                except OSError:
+                    pass
+
+            _validate_call_candidate(tmp_model, tmp_metrics)
+
+            if MODEL_PATH.exists():
+                shutil.copy2(MODEL_PATH, bak_model)
+            if METRICS_PATH.exists():
+                shutil.copy2(METRICS_PATH, bak_metrics)
+
+            try:
+                _safe_replace(tmp_model, MODEL_PATH)
+                _safe_replace(tmp_metrics, METRICS_PATH)
+            except Exception:
+                if bak_model.exists():
+                    shutil.copy2(bak_model, MODEL_PATH)
+                if bak_metrics.exists():
+                    shutil.copy2(bak_metrics, METRICS_PATH)
+                raise
+        finally:
+            tmp_model.unlink(missing_ok=True)
+            tmp_metrics.unlink(missing_ok=True)
 
     return metrics
 
@@ -1464,7 +1761,7 @@ def _build_why_fake_and_actions(
     """Builds strictly evidence-grounded reasons, verification questions, and end actions."""
     clauses = [
         c.strip()
-        for c in re.split(r"(?<=[.!?])\s+|\n+|;", clean_text)
+        for c in re.split(r"(?<=[.!?।])\s+|\n+|;", clean_text)
         if c.strip()
     ]
     info = intent_info or _analyze_intent_and_escalation(clean_text)
@@ -1495,12 +1792,26 @@ def _build_why_fake_and_actions(
                 "Language patterns closely resemble previously observed scam calls, though no single explicit fee/OTP/QR demand was matched."
             )
     else:
-        why_fake.append(
-            TRAP_EXPLANATIONS.get(
-                trap_type,
-                "Conversation matches routine legitimate communication with no coercive or financial demands.",
+        if info.get("awareness_signals") and not (
+            info.get("service_signals")
+            or (
+                info.get("recruitment_signals")
+                and not (
+                    len(info.get("recruitment_signals", [])) == 1
+                    and "zero-fee/zero-OTP policy" in info.get("recruitment_signals", [""])[0]
+                )
             )
-        )
+        ):
+            why_fake.append(
+                "Protective fraud-awareness or safety-warning context with zero active scam or credential demands."
+            )
+        else:
+            why_fake.append(
+                TRAP_EXPLANATIONS.get(
+                    trap_type,
+                    "Conversation matches routine legitimate communication with no coercive or financial demands.",
+                )
+            )
         negated = info.get("negated_clauses", [])
         if negated:
             why_fake.append(f"Explicitly confirms no sensitive/payment ask: \"{negated[0]}\"")
@@ -1572,8 +1883,12 @@ def _build_why_fake_and_actions(
     elif verdict == "SUSPICIOUS":
         end_actions = [
             "Pause after ending the call — do not transfer money, share OTPs, or click sent links.",
-            "Independently verify the organization using its official website, careers portal, or published helpline.",
+            "Independently verify the organization using its official website or published customer-care helpline.",
             "Save the transcript in Evidence Vault if any pressure or follow-up demands continue.",
+        ]
+    elif info.get("awareness_signals") and not (info.get("recruitment_signals") or info.get("service_signals")):
+        end_actions = [
+            "Protective safety warning verified — continue never sharing OTPs, PINs, passwords, or unverified links.",
         ]
     else:
         end_actions = [
@@ -1656,8 +1971,39 @@ class CallAuthenticityClassifier:
     def detect_trap_type(
         self, text: str, fake_probability: Optional[float] = None
     ) -> str:
-        """Selects trap_type via cosine similarity to dataset archetypes."""
+        """Selects trap_type evidence-first from explicit triggers, with TF-IDF archetype fallback."""
         is_fake = fake_probability is None or fake_probability >= 0.38
+        clean = " ".join((text or "").split())
+        if clean:
+            intent_info = _analyze_intent_and_escalation(clean)
+            if is_fake:
+                kinds = {t["kind"] for t in intent_info.get("escalation_triggers", [])}
+                if "authority_impersonation_coercion" in kinds:
+                    return "digital_arrest_impersonation"
+                if (
+                    "otp_credential_request" in kinds
+                    or "upi_pin_qr_trap" in kinds
+                    or "remote_access_request" in kinds
+                ):
+                    return "kyc_otp_qr_trap"
+                if "upfront_fee" in kinds:
+                    return "payment_fee_demand"
+                if "task_group_referral" in kinds or "direct_offer_no_interview" in kinds:
+                    return "group_internship_trap"
+            else:
+                rec_sigs = intent_info.get("recruitment_signals", [])
+                only_negated_policy_rec = (
+                    len(rec_sigs) == 1
+                    and "zero-fee/zero-OTP policy" in rec_sigs[0]
+                    and bool(intent_info.get("awareness_signals"))
+                )
+                if rec_sigs and not only_negated_policy_rec:
+                    return "genuine_interview_call"
+                if intent_info.get("service_signals"):
+                    return "genuine_service_call"
+                if intent_info.get("casual_signals") or intent_info.get("awareness_signals"):
+                    return "genuine_casual_call"
+
         matrix = self.fake_archetype_matrix if is_fake else self.real_archetype_matrix
         labels = self.fake_trap_labels if is_fake else self.real_trap_labels
         default_trap = "payment_fee_demand" if is_fake else "genuine_casual_call"
@@ -1789,6 +2135,7 @@ class CallAuthenticityClassifier:
         recruitment_signals = intent_info["recruitment_signals"]
         service_signals = intent_info["service_signals"]
         casual_signals = intent_info["casual_signals"]
+        awareness_signals = intent_info.get("awareness_signals", [])
         lower_clean = clean.lower()
         word_count = len(clean.split())
 
@@ -1809,6 +2156,7 @@ class CallAuthenticityClassifier:
             len(recruitment_signals) >= 2
             or len(service_signals) >= 1
             or len(casual_signals) >= 1
+            or len(awareness_signals) >= 1
             or (
                 len(recruitment_signals) == 1
                 and not has_vague_outreach
@@ -1848,13 +2196,16 @@ class CallAuthenticityClassifier:
             high_triggers = [t for t in escalation_triggers if t["severity"] == "high"]
             med_triggers = [t for t in escalation_triggers if t["severity"] == "medium"]
             if high_triggers:
+                is_non_latin_ood = bool(re.search(r"[\u0C00-\u0C7F\u0900-\u097F]", clean))
                 effective_rule = max(rule_risk_score, 0.72)
-                fake_prob = round(
-                    min(0.9999, 0.30 * raw_fake_prob + 0.70 * effective_rule),
-                    4,
-                )
+                hybrid_prob = 0.30 * raw_fake_prob + 0.70 * effective_rule
+                if is_non_latin_ood:
+                    hybrid_prob = max(hybrid_prob, 0.74)
+                fake_prob = round(min(0.9999, hybrid_prob), 4)
                 calibration_note = (
-                    "Hybrid score combining calibrated TF-IDF model confidence and verified transcript risk rules."
+                    "Verified transcript risk rules prioritized over out-of-distribution non-Latin TF-IDF score."
+                    if is_non_latin_ood
+                    else "Hybrid score combining calibrated TF-IDF model confidence and verified transcript risk rules."
                 )
             elif med_triggers:
                 fake_prob = round(
@@ -1866,12 +2217,22 @@ class CallAuthenticityClassifier:
                 )
             elif len(recruitment_signals) >= 2 or (
                 len(recruitment_signals) == 1 and raw_fake_prob < 0.65
-            ) or service_signals or casual_signals:
-                cap = 0.16 if len(recruitment_signals) >= 3 else 0.24
+            ) or service_signals or casual_signals or awareness_signals:
+                cap = 0.16 if (len(recruitment_signals) >= 3 or awareness_signals) else 0.24
                 fake_prob = round(min(raw_fake_prob, cap), 4)
-                calibration_note = (
-                    "Standard recruitment/service intent verified with zero scam escalation triggers."
-                )
+                if awareness_signals and not (recruitment_signals or service_signals):
+                    if re.search(r"[\u0C00-\u0C7F\u0900-\u097F]", clean):
+                        calibration_note = (
+                            "Protective safety-warning context verified; raw TF-IDF model_confidence reflects out-of-distribution non-Latin script rather than calibrated scam confidence."
+                        )
+                    else:
+                        calibration_note = (
+                            "Protective fraud-awareness or safety-warning context verified with zero scam escalation triggers."
+                        )
+                else:
+                    calibration_note = (
+                        "Standard recruitment/service intent verified with zero scam escalation triggers."
+                    )
             else:
                 fake_prob = raw_fake_prob
                 calibration_note = "Calibrated TF-IDF + Logistic Regression model score."
@@ -1895,7 +2256,11 @@ class CallAuthenticityClassifier:
                     trap_type = "payment_fee_demand"
                 elif "task_group_referral" in kinds or "direct_offer_no_interview" in kinds:
                     trap_type = "group_internship_trap"
-            elif verdict == "REAL_CALL" and recruitment_signals:
+            elif verdict == "REAL_CALL" and recruitment_signals and not (
+                len(recruitment_signals) == 1
+                and "zero-fee/zero-OTP policy" in recruitment_signals[0]
+                and awareness_signals
+            ):
                 trap_type = "genuine_interview_call"
 
         if user_override is not None and user_override.get("trap_type"):
@@ -1960,9 +2325,10 @@ def predict_call_authenticity(transcript_or_matter: str) -> Dict[str, Any]:
 
 
 def train_model_from_dataset() -> Dict[str, Any]:
-    metrics = train_and_save_model()
-    get_shared_classifier().reload()
-    return metrics
+    with _TRAINING_LOCK:
+        metrics = train_and_save_model()
+        get_shared_classifier().reload()
+        return metrics
 
 
 def train_call_feedback(
@@ -1981,37 +2347,40 @@ def train_call_feedback(
             clean_text, fake_probability=0.95 if numeric_label == 1 else 0.05
         )
 
-    rows = _load_dataset_rows()
-    norm_key = clean_text.lower()
-    sample_added = False
-    sample_updated = False
+    with _TRAINING_LOCK:
+        rows = _load_dataset_rows()
+        orig_rows = [dict(r) for r in rows]
+        norm_key = clean_text.lower()
+        sample_added = False
+        sample_updated = False
 
-    for row in rows:
-        existing_key = " ".join(str(row.get("text", "")).split()).lower()
-        if existing_key == norm_key:
-            row["text"] = clean_text
-            row["label"] = numeric_label
-            row["trap_type"] = resolved_trap
-            row["source"] = "user_feedback"
-            sample_updated = True
-            break
+        for row in rows:
+            existing_key = " ".join(str(row.get("text", "")).split()).lower()
+            if existing_key == norm_key:
+                row["text"] = clean_text
+                row["label"] = numeric_label
+                row["trap_type"] = resolved_trap
+                row["source"] = "user_feedback"
+                sample_updated = True
+                break
 
-    if not sample_updated:
-        rows.append(
-            {
-                "text": clean_text,
-                "label": numeric_label,
-                "trap_type": resolved_trap,
-                "source": "user_feedback",
-            }
-        )
-        sample_added = True
+        if not sample_updated:
+            rows.append(
+                {
+                    "text": clean_text,
+                    "label": numeric_label,
+                    "trap_type": resolved_trap,
+                    "source": "user_feedback",
+                }
+            )
+            sample_added = True
 
-    DATA_PATH.parent.mkdir(parents=True, exist_ok=True)
-    with DATA_PATH.open("w", encoding="utf-8") as f:
-        json.dump(rows, f, indent=2, ensure_ascii=False)
-
-    metrics = train_model_from_dataset()
+        _atomic_write_json(DATA_PATH, rows)
+        try:
+            metrics = train_model_from_dataset()
+        except Exception:
+            _atomic_write_json(DATA_PATH, orig_rows)
+            raise
     return {
         "status": "retrained",
         "sample_added": sample_added,

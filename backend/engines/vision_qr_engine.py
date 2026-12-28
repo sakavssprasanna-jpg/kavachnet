@@ -39,6 +39,9 @@ from engines.url_matter_classifier import (
 from engines.vision_ela_engine import VisionElaEngine
 
 KB_PATH = Path(__file__).resolve().parent.parent / "data" / "company_verification_kb.json"
+MAX_WORKING_IMAGE_DIM = 1800
+MAX_OCR_IMAGE_DIM = 1400
+MAX_DECODE_PIXELS = 24_000_000
 
 UPI_HANDLE_REGEX = re.compile(
     r"[a-zA-Z0-9._-]+@(?:okaxis|okicici|okhdfcbank|oksbi|ybl|paytm|ibl|axl|upi|icici|sbi|hdfcbank|axisbank|airtel)",
@@ -265,8 +268,11 @@ class VisualQrEngine:
         self._kb_cache: Optional[Dict[str, Any]] = None
         self._ocr_engine: Any = None
         self._ocr_lock = threading.Lock()
+        self._ocr_infer_lock = threading.Lock()
+        self._ocr_state_lock = threading.Lock()
+        self._ocr_timed_out_future: Optional[concurrent.futures.Future] = None
         self._executor = concurrent.futures.ThreadPoolExecutor(
-            max_workers=2, thread_name_prefix="kavach_visual_qr"
+            max_workers=1, thread_name_prefix="kavach_visual_qr"
         )
         # Strictly deterministic lexical-only URL checker (no network WHOIS jitter)
         self.url_engine = UrlEntropyEngine(whois_timeout_sec=0.0, enable_whois=False)
@@ -299,9 +305,31 @@ class VisualQrEngine:
 
     @staticmethod
     def _decode_image(image_bytes: bytes) -> Optional[Any]:
-        """Decodes PNG/JPG/WEBP bytes into BGR numpy ndarray deterministically."""
+        """Decodes PNG/JPG/WEBP bytes into BGR numpy ndarray deterministically with pre-decode pixel cap."""
         if not image_bytes:
             return None
+
+        # Pre-decode header pixel check prevents decompression bombs before cv2.imdecode allocates RAM
+        try:
+            from PIL import Image  # type: ignore
+
+            try:
+                with Image.open(io.BytesIO(image_bytes)) as hdr_img:
+                    w, h = hdr_img.size
+            except Image.DecompressionBombError as exc:
+                raise ValueError(
+                    f"Image pixel dimensions exceed the {MAX_DECODE_PIXELS:,} pixel limit."
+                ) from exc
+            if int(w) * int(h) > MAX_DECODE_PIXELS:
+                raise ValueError(
+                    f"Image resolution ({w}x{h}) exceeds the {MAX_DECODE_PIXELS:,} pixel (24MP) limit."
+                )
+        except ValueError:
+            raise
+        except Exception:
+            # Malformed/non-image headers safely fall through to decoder returning None
+            pass
+
         try:
             import cv2  # type: ignore
             import numpy as np  # type: ignore
@@ -317,11 +345,32 @@ class VisualQrEngine:
             import numpy as np  # type: ignore
             from PIL import Image  # type: ignore
 
-            pil_img = Image.open(io.BytesIO(image_bytes)).convert("RGB")
-            rgb = np.array(pil_img)
+            with Image.open(io.BytesIO(image_bytes)) as pil_src:
+                pil_img = pil_src.convert("RGB")
+                rgb = np.array(pil_img)
             return rgb[:, :, ::-1].copy()
         except Exception:
             return None
+
+    @staticmethod
+    def _cap_working_image(
+        bgr_img: Any, max_dim: int = MAX_WORKING_IMAGE_DIM
+    ) -> Tuple[Any, Tuple[int, int]]:
+        """Downscales oversized frames for processing while returning original (width, height)."""
+        h, w = bgr_img.shape[:2]
+        orig_dims = (int(w), int(h))
+        largest = max(h, w)
+        if largest <= max_dim:
+            return bgr_img, orig_dims
+        import cv2  # type: ignore
+
+        scale = max_dim / float(largest)
+        resized = cv2.resize(
+            bgr_img,
+            (max(1, int(round(w * scale))), max(1, int(round(h * scale)))),
+            interpolation=cv2.INTER_AREA,
+        )
+        return resized, orig_dims
 
     @staticmethod
     def _detect_qr_with_status(bgr_img: Any) -> Tuple[List[str], int, str]:
@@ -394,35 +443,33 @@ class VisualQrEngine:
         gray = cv2.cvtColor(bgr_img, cv2.COLOR_BGR2GRAY)
         h, w = gray.shape[:2]
 
-        # Pass 1: Full-frame color, grayscale, and upscaled grayscale
-        full_candidates: List[Tuple[Any, float]] = [(bgr_img, 1.0), (gray, 1.0)]
-        if max(h, w) < 1000:
-            full_candidates.append(
-                (
-                    cv2.resize(gray, (w * 2, h * 2), interpolation=cv2.INTER_CUBIC),
-                    0.5,
-                )
-            )
-        for frame, scale_inv in full_candidates:
+        # Pass 1: Full-frame color, grayscale, and upscaled grayscale sequentially
+        for frame, scale_inv in ((bgr_img, 1.0), (gray, 1.0)):
             polys, _ = _scan_image(frame, 0, 0, scale_inv)
             decoded_polys.extend(polys)
+        if max(h, w) < 1000:
+            upscaled_gray = cv2.resize(
+                gray, (w * 2, h * 2), interpolation=cv2.INTER_CUBIC
+            )
+            polys, _ = _scan_image(upscaled_gray, 0, 0, 0.5)
+            decoded_polys.extend(polys)
+            del upscaled_gray
 
         # Pass 2: Iterative masking (erases decoded QRs to reveal secondary/smaller QRs)
         work_gray = _mask_polys(gray, decoded_polys) if decoded_polys else gray.copy()
         for _ in range(5):
             iter_polys: List[Any] = []
-            for frame, scale_inv in (
-                (work_gray, 1.0),
-                (
-                    cv2.resize(work_gray, (w * 2, h * 2), interpolation=cv2.INTER_CUBIC),
-                    0.5,
+            polys, _ = _scan_image(work_gray, 0, 0, 1.0)
+            if polys:
+                iter_polys.extend(polys)
+            if max(h, w) < 1200:
+                upscaled_work = cv2.resize(
+                    work_gray, (w * 2, h * 2), interpolation=cv2.INTER_CUBIC
                 )
-                if max(h, w) < 1200
-                else (work_gray, 1.0),
-            ):
-                polys, _ = _scan_image(frame, 0, 0, scale_inv)
-                if polys:
-                    iter_polys.extend(polys)
+                polys_up, _ = _scan_image(upscaled_work, 0, 0, 0.5)
+                del upscaled_work
+                if polys_up:
+                    iter_polys.extend(polys_up)
             if not iter_polys:
                 break
             decoded_polys.extend(iter_polys)
@@ -454,42 +501,41 @@ class VisualQrEngine:
                 padded_roi = cv2.copyMakeBorder(
                     roi, pad_q, pad_q, pad_q, pad_q, cv2.BORDER_CONSTANT, value=255
                 )
-                roi_attempts = [
-                    (padded_roi, 1.0),
-                    (
-                        cv2.resize(
+                roi_scales: List[Tuple[str, float]] = [
+                    ("orig", 1.0),
+                    ("half", 2.0),
+                    ("one_half", 1.0 / 1.5),
+                ]
+                if max(padded_roi.shape[:2]) < 360:
+                    roi_scales.append(("double", 0.5))
+                for scale_kind, s_inv in roi_scales:
+                    if scale_kind == "orig":
+                        attempt_img = padded_roi
+                    elif scale_kind == "half":
+                        attempt_img = cv2.resize(
                             padded_roi,
                             (0, 0),
                             fx=0.5,
                             fy=0.5,
                             interpolation=cv2.INTER_AREA,
-                        ),
-                        2.0,
-                    ),
-                    (
-                        cv2.resize(
+                        )
+                    elif scale_kind == "one_half":
+                        attempt_img = cv2.resize(
                             padded_roi,
                             (0, 0),
                             fx=1.5,
                             fy=1.5,
                             interpolation=cv2.INTER_CUBIC,
-                        ),
-                        1.0 / 1.5,
-                    ),
-                ]
-                if max(padded_roi.shape[:2]) < 360:
-                    roi_attempts.append(
-                        (
-                            cv2.resize(
-                                padded_roi,
-                                (padded_roi.shape[1] * 2, padded_roi.shape[0] * 2),
-                                interpolation=cv2.INTER_NEAREST,
-                            ),
-                            0.5,
                         )
-                    )
-                for attempt_img, s_inv in roi_attempts:
+                    else:
+                        attempt_img = cv2.resize(
+                            padded_roi,
+                            (padded_roi.shape[1] * 2, padded_roi.shape[0] * 2),
+                            interpolation=cv2.INTER_NEAREST,
+                        )
                     polys, _ = _scan_image(attempt_img, bx - pad_q, by - pad_q, s_inv)
+                    if scale_kind != "orig":
+                        del attempt_img
                     if polys:
                         decoded_polys.extend(polys)
                         work_gray = _mask_polys(work_gray, polys)
@@ -766,26 +812,31 @@ class VisualQrEngine:
             qr_url_analyses,
         )
 
+    @staticmethod
+    def _prepare_ocr_image(bgr_img: Any, max_dim: int = MAX_OCR_IMAGE_DIM) -> Any:
+        """Downscales image to OCR ceiling before submitting to background worker."""
+        h, w = bgr_img.shape[:2]
+        largest = max(h, w)
+        if largest <= max_dim:
+            return bgr_img
+        import cv2  # type: ignore
+
+        scale = max_dim / float(largest)
+        return cv2.resize(
+            bgr_img,
+            (max(1, int(w * scale)), max(1, int(h * scale))),
+            interpolation=cv2.INTER_AREA,
+        )
+
     def _run_rapid_ocr(self, bgr_img: Any) -> Tuple[str, str, str]:
-        """Runs cached RapidOCR deterministically on a downscaled image."""
+        """Runs cached RapidOCR deterministically with serialized inference."""
         ocr = self._get_ocr_engine()
         if ocr is None:
             return "", "OCR engine unavailable; text-based image analysis is incomplete.", "FAILED"
 
-        import cv2  # type: ignore
-
-        img = bgr_img
-        h, w = img.shape[:2]
-        max_dim = max(h, w)
-        if max_dim > 1400:
-            scale = 1400.0 / float(max_dim)
-            img = cv2.resize(
-                img,
-                (max(1, int(w * scale)), max(1, int(h * scale))),
-                interpolation=cv2.INTER_AREA,
-            )
-
-        res, _ = ocr(img)
+        img = self._prepare_ocr_image(bgr_img, max_dim=MAX_OCR_IMAGE_DIM)
+        with self._ocr_infer_lock:
+            res, _ = ocr(img)
         if not res:
             return "", "OCR completed cleanly; no readable text regions detected in image.", "SUCCESS"
 
@@ -812,7 +863,7 @@ class VisualQrEngine:
         return "", "OCR completed cleanly; no readable text detected in image.", "SUCCESS"
 
     def _extract_text_bounded(self, bgr_img: Any) -> Tuple[str, str, str]:
-        """Runs optional OCR inside a strict timeout guard so endpoint never hangs."""
+        """Runs serialized OCR inside a strict timeout guard without queueing behind timed-out tasks."""
         if bgr_img is None:
             return "", "Could not decode image bytes.", "FAILED"
         if importlib.util.find_spec("rapidocr_onnxruntime") is None:
@@ -822,10 +873,27 @@ class VisualQrEngine:
                 "FAILED",
             )
 
-        future = self._executor.submit(self._run_rapid_ocr, bgr_img)
+        with self._ocr_state_lock:
+            if (
+                self._ocr_timed_out_future is not None
+                and not self._ocr_timed_out_future.done()
+            ):
+                return (
+                    "",
+                    f"OCR worker busy finishing an earlier timed-out request (limit {self.ocr_timeout_sec:.0f}s); evaluated decoded QR payloads without inventing OCR text.",
+                    "TIMEOUT",
+                )
+            self._ocr_timed_out_future = None
+            ocr_img = self._prepare_ocr_image(bgr_img, max_dim=MAX_OCR_IMAGE_DIM)
+            future = self._executor.submit(self._run_rapid_ocr, ocr_img)
+
         try:
             return future.result(timeout=self.ocr_timeout_sec)
         except concurrent.futures.TimeoutError:
+            with self._ocr_state_lock:
+                done_fn = getattr(future, "done", None)
+                if callable(done_fn) and not done_fn():
+                    self._ocr_timed_out_future = future
             return (
                 "",
                 f"OCR timed out after {self.ocr_timeout_sec:.0f}s; text-based image analysis is incomplete. Evaluated decoded QR payloads without inventing OCR text.",
@@ -946,11 +1014,6 @@ class VisualQrEngine:
                 v_note = (
                     f"Hostname '{hostname}' matches KavachNet verified official college/institution domain ({registered}) over HTTPS."
                 )
-            elif is_official_https:
-                domain_category = "VERIFIED_OFFICIAL_DOMAIN"
-                v_note = (
-                    f"Hostname '{hostname}' matches KavachNet verified official HTTPS allowlist ({registered}); live destination page was not fetched."
-                )
             elif is_google_form_host and url_class not in ("MALICIOUS",):
                 domain_category = "THIRD_PARTY_REGISTRATION_PLATFORM"
                 v_note = (
@@ -960,6 +1023,11 @@ class VisualQrEngine:
                 domain_category = "THIRD_PARTY_REGISTRATION_PLATFORM"
                 v_note = (
                     f"Domain '{registered or host_l}' is a recognized third-party registration/event platform, not an official college-owned domain. Not classified as fraudulent by domain alone, but institutional authorization requires independent confirmation."
+                )
+            elif is_official_https:
+                domain_category = "VERIFIED_OFFICIAL_DOMAIN"
+                v_note = (
+                    f"Hostname '{hostname}' matches KavachNet verified official HTTPS allowlist ({registered}); live destination page was not fetched."
                 )
             elif url_class == "MALICIOUS":
                 domain_category = "SUSPICIOUS_IMPERSONATION_DOMAIN"
@@ -991,7 +1059,11 @@ class VisualQrEngine:
                     "redirect_followed": False,
                     "redirect_status": redirect_status,
                     "threat_intel_result": f"{threat_status} ({reputation})",
-                    "ownership_reputation_verified": is_official_https,
+                    "ownership_reputation_verified": (
+                        is_official_https
+                        and domain_category
+                        in ("OFFICIAL_COLLEGE_DOMAIN", "VERIFIED_OFFICIAL_DOMAIN")
+                    ),
                     "url_classification": url_class,
                     "risk_score": float(u.get("risk_score", 0.0)),
                     "verification_note": v_note,
@@ -1006,10 +1078,14 @@ class VisualQrEngine:
         bgr_img: Any,
         visual_signature: str,
         qr_visual_status: str,
+        orig_dimensions: Optional[Tuple[int, int]] = None,
     ) -> Dict[str, Any]:
         """Runs deterministic SHA-256 integrity + non-blocking ELA signal checks."""
         sha256_hex = hashlib.sha256(image_bytes).hexdigest()
-        h, w = bgr_img.shape[:2]
+        if orig_dimensions is not None:
+            w, h = orig_dimensions
+        else:
+            h, w = bgr_img.shape[:2]
         ela_status = "UNAVAILABLE"
         ela_score: Optional[float] = None
         tampering_prob: Optional[float] = None
@@ -1018,7 +1094,7 @@ class VisualQrEngine:
 
         try:
             ela_score, tampering_prob, _, regions, _ = self.ela_engine._compute_ela(
-                image_bytes
+                image_bytes, include_visuals=False
             )
             ela_status = "COMPUTED"
             hotspot_count = len(regions or [])
@@ -1765,8 +1841,8 @@ class VisualQrEngine:
                 "donts": donts,
             }
 
-        bgr_img = self._decode_image(image_bytes)
-        if bgr_img is None:
+        raw_bgr_img = self._decode_image(image_bytes)
+        if raw_bgr_img is None:
             sha_corrupt = hashlib.sha256(image_bytes).hexdigest()
             missing_corrupt = [
                 "Uploaded bytes could not be decoded as a readable image; QR decoding and OCR failed."
@@ -1869,6 +1945,11 @@ class VisualQrEngine:
                 "donts": donts,
             }
 
+        bgr_img, orig_dimensions = self._cap_working_image(
+            raw_bgr_img, max_dim=MAX_WORKING_IMAGE_DIM
+        )
+        raw_bgr_img = None
+
         raw_qrs, undecodable_count, qr_visual_status = self._detect_qr_with_status(bgr_img)
         (
             qr_items,
@@ -1881,6 +1962,7 @@ class VisualQrEngine:
         ) = self._classify_qr_items(raw_qrs, undecodable_count=undecodable_count)
 
         extracted_text, ocr_note, ocr_status = self._extract_text_bounded(bgr_img)
+        bgr_img = None
         if extracted_text:
             # Repair common tiny-font OCR splits/missing colons in URLs deterministically
             extracted_text = re.sub(
@@ -1974,9 +2056,10 @@ class VisualQrEngine:
         )
         image_forensics = self._compute_image_forensics(
             image_bytes=image_bytes,
-            bgr_img=bgr_img,
+            bgr_img=None,
             visual_signature=visual_signature,
             qr_visual_status=qr_visual_status,
+            orig_dimensions=orig_dimensions,
         )
 
         qr_reasons = [flag for item in qr_items for flag in item.get("risk_flags", [])]

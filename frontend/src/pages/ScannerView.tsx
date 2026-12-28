@@ -58,6 +58,7 @@ import type {
   VisionAnalysisResult,
   VoiceAnalysisResult,
 } from '../types/kavach';
+import { buildVoiceConfidenceDisplay } from '../utils/voiceMetricsDisplay';
 
 interface ScannerViewProps {
   activeTab: ScannerTab;
@@ -208,11 +209,13 @@ function buildPlainLanguageSummary(res: NlpAnalysisResult): {
   if (
     res.plainSummary &&
     (res.verdict === 'VERIFY_FIRST' ||
+      res.verdict === 'NEEDS_CONTEXT' ||
       res.detectedTrapType === 'verified_ats_job_link' ||
       res.detectedTrapType === 'verified_domain_review_text' ||
       res.detectedTrapType === 'unconfirmed_ml_review' ||
       res.detectedTrapType === 'urgency_only_review' ||
-      res.detectedTrapType === 'non_standard_brand_domain')
+      res.detectedTrapType === 'non_standard_brand_domain' ||
+      res.detectedTrapType === 'unverified_payment_context')
   ) {
     whatItIs = res.plainSummary;
   } else if (isUrlOnly) {
@@ -1607,6 +1610,29 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
                               {flag}
                             </span>
                           ))}
+                          {nlpResult.reasonCodes
+                            ?.filter(
+                              (code) =>
+                                !(nlpResult.lexicalFlags || []).some(
+                                  (f) => f.split(' ')[0].toUpperCase() === code
+                                )
+                            )
+                            .map((code) => (
+                              <span
+                                key={`rc-${code}`}
+                                className={`rounded-md border px-2 py-0.5 kn-mono text-[10px] font-semibold ${
+                                  nlpResult.verdict === 'SAFE'
+                                    ? 'border-emerald-400/30 bg-emerald-500/10 text-emerald-200'
+                                    : nlpResult.verdict === 'NEEDS_CONTEXT' ||
+                                        nlpResult.verdict === 'VERIFY_FIRST' ||
+                                        nlpResult.verdict === 'UNKNOWN'
+                                      ? 'border-sky-400/30 bg-sky-500/10 text-sky-200'
+                                      : 'border-rose-400/35 bg-rose-500/10 text-rose-200'
+                                }`}
+                              >
+                                {code}
+                              </span>
+                            ))}
                         </div>
                       );
                     })()}
@@ -2870,16 +2896,13 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
                           : voiceResult.verdict === 'SAFE'
                             ? 'border-emerald-500/35 bg-gradient-to-br from-emerald-500/[0.08] via-[#0b1222] to-[#060911]'
                             : 'border-sky-500/35 bg-gradient-to-br from-sky-500/[0.08] via-[#0b1222] to-[#060911]';
-                    const fakeProbPct =
-                      voiceResult.mlFakeProbability !== undefined &&
-                      voiceResult.mlFakeProbability !== null
-                        ? Math.round(voiceResult.mlFakeProbability * 1000) / 10
-                        : null;
-                    const confidencePct =
-                      voiceResult.modelConfidence !== undefined &&
-                      voiceResult.modelConfidence !== null
-                        ? Math.round(voiceResult.modelConfidence * 1000) / 10
-                        : null;
+                    const voiceDisplay = buildVoiceConfidenceDisplay(
+                      voiceResult.mlFakeProbability,
+                      voiceResult.modelConfidence,
+                      voiceResult.calibrationNote,
+                    );
+                    const fakeProbPct = voiceDisplay.fakeProbPct;
+                    const rawModelScorePct = voiceDisplay.rawModelScorePct;
 
                     return (
                       <div className={`rounded-2xl border p-4 space-y-3.5 ${heroTone}`}>
@@ -2929,20 +2952,23 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
                             {fakeProbPct !== null && (
                               <div className="rounded-xl border border-white/[0.08] bg-[#060911]/75 px-3 py-2">
                                 <div className="kn-mono text-[9px] uppercase text-slate-400">
-                                  ML Fake Prob
+                                  {voiceDisplay.fakeProbLabel}
                                 </div>
                                 <div className="kn-mono text-base font-extrabold text-cyan-200 kn-tabular">
                                   {fakeProbPct.toFixed(1)}%
                                 </div>
                               </div>
                             )}
-                            {confidencePct !== null && (
+                            {rawModelScorePct !== null && (
                               <div className="rounded-xl border border-white/[0.08] bg-[#060911]/75 px-3 py-2">
                                 <div className="kn-mono text-[9px] uppercase text-slate-400">
-                                  Confidence
+                                  {voiceDisplay.rawModelLabel}
                                 </div>
                                 <div className="kn-mono text-base font-extrabold text-slate-100 kn-tabular">
-                                  {confidencePct.toFixed(1)}%
+                                  {rawModelScorePct.toFixed(1)}%
+                                </div>
+                                <div className="kn-mono text-[9px] text-slate-400">
+                                  {voiceDisplay.rawModelSubtext}
                                 </div>
                               </div>
                             )}
@@ -2976,6 +3002,25 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
                                 }}
                               />
                             </div>
+                          </div>
+                        )}
+
+                        {voiceDisplay.calibrationNote && (
+                          <div
+                            className={`flex items-start gap-2 rounded-xl border px-3 py-2 text-xs leading-relaxed ${
+                              voiceDisplay.isOutOfDistributionNote
+                                ? 'border-amber-500/35 bg-amber-500/[0.08] text-amber-100'
+                                : 'border-cyan-500/25 bg-cyan-500/[0.06] text-slate-200'
+                            }`}
+                          >
+                            <Info
+                              className={`w-4 h-4 shrink-0 mt-0.5 ${
+                                voiceDisplay.isOutOfDistributionNote
+                                  ? 'text-amber-300'
+                                  : 'text-cyan-300'
+                              }`}
+                            />
+                            <span>{voiceDisplay.calibrationNote}</span>
                           </div>
                         )}
 

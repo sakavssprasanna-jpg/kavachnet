@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
+import threading
+import weakref
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
@@ -94,6 +98,70 @@ visual_qr_engine = VisualQrEngine(ocr_timeout_sec=15.0)
 vault_manager = EvidenceVaultManager()
 incident_engine = IncidentRecoveryEngine()
 recovery_companion = RecoveryCompanionEngine()
+
+def _resolve_max_audio_upload_bytes() -> int:
+    raw_bytes = os.getenv("KAVACHNET_MAX_AUDIO_UPLOAD_BYTES", "").strip()
+    if raw_bytes:
+        try:
+            return max(1024, int(raw_bytes))
+        except ValueError:
+            pass
+    raw_mb = os.getenv("KAVACHNET_MAX_AUDIO_UPLOAD_MB", "25").strip()
+    try:
+        return max(1, int(raw_mb)) * 1024 * 1024
+    except ValueError:
+        return 25 * 1024 * 1024
+
+
+MAX_IMAGE_UPLOAD_BYTES = 10 * 1024 * 1024
+MAX_AUDIO_UPLOAD_BYTES = _resolve_max_audio_upload_bytes()
+VISUAL_SCAN_QUEUE_TIMEOUT_SEC = 20.0
+_VISUAL_SEMAPHORE_LOCK = threading.Lock()
+_VISUAL_SCAN_SEMAPHORES: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore]" = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _get_visual_scan_semaphore() -> asyncio.Semaphore:
+    """Returns a loop-bound Semaphore(1) so single-worker production shares 1 gate and tests stay loop-safe."""
+    loop = asyncio.get_running_loop()
+    with _VISUAL_SEMAPHORE_LOCK:
+        sem = _VISUAL_SCAN_SEMAPHORES.get(loop)
+        if sem is None:
+            sem = asyncio.Semaphore(1)
+            _VISUAL_SCAN_SEMAPHORES[loop] = sem
+        return sem
+
+
+async def _read_upload_bytes_limited(
+    upload: UploadFile,
+    max_bytes: int = MAX_IMAGE_UPLOAD_BYTES,
+    chunk_size: int = 256 * 1024,
+    resource_label: str = "image",
+) -> bytes:
+    """Streams upload chunks into memory up to max_bytes, raising HTTP 413 cleanly on overflow."""
+    chunks: List[bytes] = []
+    total = 0
+    try:
+        while True:
+            chunk = await upload.read(chunk_size)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                chunks.clear()
+                if max_bytes >= 1024 * 1024:
+                    limit_desc = f"{max(1, max_bytes // (1024 * 1024))} MB"
+                else:
+                    limit_desc = f"{max_bytes} bytes"
+                raise HTTPException(
+                    status_code=413,
+                    detail=f"Uploaded {resource_label} exceeds maximum allowed size of {limit_desc}.",
+                )
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        chunks.clear()
 
 
 @app.on_event("startup")
@@ -313,22 +381,36 @@ async def scan_voice(
     transcript_override: Optional[str] = Form(None),
     preset: Optional[str] = Form(None),
 ) -> Dict[str, Any]:
+    file_bytes: Optional[bytes] = None
     try:
-        file_bytes = await file.read() if file is not None else None
+        file_bytes = (
+            await _read_upload_bytes_limited(
+                file,
+                max_bytes=MAX_AUDIO_UPLOAD_BYTES,
+                resource_label="audio",
+            )
+            if file is not None
+            else None
+        )
         filename = file.filename if file is not None else None
-        res = voice_engine.analyze_voice(
+        res = await run_in_threadpool(
+            voice_engine.analyze_voice,
             file_bytes=file_bytes,
             filename=filename,
             transcript=transcript,
             transcript_override=transcript_override,
             preset=preset,
         )
+    except HTTPException:
+        raise
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(
             status_code=500, detail=f"Voice scan failed: {exc}"
         ) from exc
+    finally:
+        file_bytes = None
     return {
         "audio_received": res["audio_received"],
         "audio_filename": res["audio_filename"],
@@ -389,24 +471,40 @@ async def scan_visual_qr(
     file: Optional[UploadFile] = File(None),
     context_text: Optional[str] = Form(None),
 ) -> Dict[str, Any]:
+    sem = _get_visual_scan_semaphore()
     try:
-        image_bytes = await file.read() if file is not None else None
+        await asyncio.wait_for(sem.acquire(), timeout=VISUAL_SCAN_QUEUE_TIMEOUT_SEC)
+    except asyncio.TimeoutError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Visual scan queue busy; please retry shortly.",
+        ) from exc
+
+    image_bytes: Optional[bytes] = None
+    try:
+        image_bytes = await _read_upload_bytes_limited(file) if file is not None else None
         file_name = (
             file.filename
             if file is not None and file.filename
             else "uploaded_image.png"
         )
-        return visual_qr_engine.analyze(
+        return await run_in_threadpool(
+            visual_qr_engine.analyze,
             image_bytes=image_bytes,
             file_name=file_name,
             context_text=context_text or "",
         )
+    except HTTPException:
+        raise
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(
             status_code=500, detail=f"Visual & QR scan failed: {exc}"
         ) from exc
+    finally:
+        image_bytes = None
+        sem.release()
 
 
 @app.post("/api/scan/image-qr")
@@ -414,17 +512,38 @@ async def scan_image_qr(
     file: Optional[UploadFile] = File(None),
     preset: Optional[str] = Form(None),
 ) -> Dict[str, Any]:
-    image_bytes = await file.read() if file is not None else None
-    file_name = (
-        file.filename
-        if file is not None and file.filename
-        else "GPay_Receipt_Edited_24500_Screenshot.png"
-        if preset == "edited-gpay-receipt"
-        else "uploaded_image.png"
-    )
-    res = vision_engine.analyze(
-        image_bytes=image_bytes, file_name=file_name, preset=preset
-    )
+    sem = _get_visual_scan_semaphore()
+    try:
+        await asyncio.wait_for(sem.acquire(), timeout=VISUAL_SCAN_QUEUE_TIMEOUT_SEC)
+    except asyncio.TimeoutError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Visual scan queue busy; please retry shortly.",
+        ) from exc
+
+    image_bytes: Optional[bytes] = None
+    try:
+        image_bytes = await _read_upload_bytes_limited(file) if file is not None else None
+        file_name = (
+            file.filename
+            if file is not None and file.filename
+            else "GPay_Receipt_Edited_24500_Screenshot.png"
+            if preset == "edited-gpay-receipt"
+            else "uploaded_image.png"
+        )
+        res = await run_in_threadpool(
+            vision_engine.analyze,
+            image_bytes=image_bytes,
+            file_name=file_name,
+            preset=preset,
+        )
+    except HTTPException:
+        raise
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    finally:
+        image_bytes = None
+        sem.release()
     risk_score = float(res["risk_score"])
     verdict = _verdict_from_score(risk_score)
 
@@ -552,12 +671,18 @@ def ml_status() -> Dict[str, Any]:
 
 @app.post("/api/ml/train")
 def ml_train() -> Dict[str, Any]:
-    return train_model_from_dataset()
+    try:
+        return train_model_from_dataset()
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @app.post("/api/ml/feedback")
 def ml_feedback(req: MlFeedbackRequest) -> Dict[str, Any]:
-    return add_feedback_and_retrain(text=req.text, label=req.label)
+    try:
+        return add_feedback_and_retrain(text=req.text, label=req.label)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 class UrlMatterScanRequest(BaseModel):
@@ -590,6 +715,8 @@ def scan_url_matter(req: UrlMatterScanRequest) -> Dict[str, Any]:
         if ml_verdict == "SCAM_TRAP"
         else "SUSPICIOUS"
         if ml_verdict == "SUSPICIOUS"
+        else "NEEDS_CONTEXT"
+        if ml_verdict == "NEEDS_CONTEXT"
         else "VERIFY_FIRST"
         if ml_verdict == "VERIFY_FIRST"
         else "UNKNOWN"

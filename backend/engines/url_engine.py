@@ -57,6 +57,15 @@ BRAND_TOKENS = (
     "nptel",
     "aicte",
     "swayam",
+    "flipkart",
+    "tcs",
+    "wipro",
+    "infosys",
+    "myntra",
+    "nykaa",
+    "meesho",
+    "zomato",
+    "swiggy",
 )
 
 # ATS / enterprise recruiting platforms (tenant subdomains should not be treated as raw brand impersonation)
@@ -122,6 +131,13 @@ ALLOWLISTED_DOMAINS = frozenset(
         "zscaler.com",
         "tcs.com",
         "infosys.com",
+        "wipro.com",
+        "flipkart.com",
+        "myntra.com",
+        "nykaa.com",
+        "meesho.com",
+        "zomato.com",
+        "swiggy.com",
         "cisco.com",
         "accenture.com",
         "python.org",
@@ -150,6 +166,18 @@ URL_EXTRACT_REGEX = re.compile(
 
 def _split_domain_parts(hostname: str) -> Dict[str, str]:
     """Extracts subdomain, domain, suffix, and exact registrable domain."""
+    clean_host = (hostname or "").strip().strip("[]").lower()
+    if clean_host:
+        try:
+            ipaddress.ip_address(clean_host)
+            return {
+                "subdomain": "",
+                "domain": clean_host,
+                "suffix": "",
+                "registered_domain": clean_host,
+            }
+        except ValueError:
+            pass
     try:
         import tldextract  # type: ignore
 
@@ -677,7 +705,19 @@ class UrlEntropyEngine:
         matched_brands = [
             b
             for b in BRAND_TOKENS
-            if (b in host_labels if len(b) <= 5 else b in hostname)
+            if (
+                (
+                    b in host_labels
+                    or bool(
+                        re.search(
+                            rf"(?:^|[.-]){re.escape(b)}(?:hr|bonus|gift|reward|voucher|coupon|offer|claim|login|auth|verify|pay|prize|careers|support|help|official|portal)",
+                            hostname,
+                        )
+                    )
+                )
+                if len(b) <= 5
+                else b in hostname
+            )
         ]
         if matched_brands:
             flags.append(
@@ -955,6 +995,262 @@ class UrlEntropyEngine:
                                 float(final_check.get("risk_score", 0.0)),
                                 42.0,
                             )
+
+            if live_meta.get("fetch_status") == "SSRF_BLOCKED":
+                if "SSRF_BLOCKED" not in item["lexical_flags"]:
+                    item["lexical_flags"].append("SSRF_BLOCKED")
+                if live_meta.get("redirect_hops") and "SSRF_BLOCKED_REDIRECT" not in item["lexical_flags"]:
+                    item["lexical_flags"].append("SSRF_BLOCKED_REDIRECT")
+                if item.get("url_classification") != "MALICIOUS":
+                    item["url_classification"] = "SUSPICIOUS"
+                    if item.get("reputation") in {
+                        "INSUFFICIENT_REPUTATION_DATA",
+                        "UNVERIFIED_EXTERNAL_DOMAIN",
+                        "CROSS_DOMAIN_REDIRECT",
+                    }:
+                        item["reputation"] = "SSRF_BLOCKED_TARGET"
+                    item["risk_score"] = max(float(item.get("risk_score", 0.0)), 58.0)
+                ssrf_reason = str(
+                    live_meta.get("reason")
+                    or "Blocked private/internal network destination or redirect (SSRF_BLOCKED)."
+                )
+                item["context_note"] = (
+                    f"{item.get('context_note', '')} {ssrf_reason}".strip()
+                    if item.get("context_note")
+                    else ssrf_reason
+                )
+
+            if live_meta.get("is_apk_download") and live_meta.get("fetch_status") != "SSRF_BLOCKED":
+                if "APK_DOWNLOAD_DETECTED" not in item["lexical_flags"]:
+                    item["lexical_flags"].append("APK_DOWNLOAD_DETECTED")
+                for apk_flag in (live_meta.get("apk_indicators") or []):
+                    if apk_flag not in item["lexical_flags"]:
+                        item["lexical_flags"].append(apk_flag)
+                fname = str(live_meta.get("download_filename") or "unknown.apk")
+                if item.get("url_classification") == "MALICIOUS":
+                    item["risk_score"] = max(float(item.get("risk_score", 0.0)), 84.0)
+                elif item.get("is_official") and item.get("scheme") == "https" and not live_meta.get("cross_domain_redirect"):
+                    if "APK_DISTRIBUTION_UNVERIFIED" not in item["lexical_flags"]:
+                        item["lexical_flags"].append("APK_DISTRIBUTION_UNVERIFIED")
+                    item["url_classification"] = "VERIFY_FIRST"
+                    item["risk_score"] = max(float(item.get("risk_score", 0.0)), 18.0)
+                    apk_note = (
+                        f"Verified official HTTPS domain serves Android APK ({fname}), "
+                        "but authorized app distribution and package signing cannot be verified automatically."
+                    )
+                    item["context_note"] = (
+                        f"{item.get('context_note', '')} {apk_note}".strip()
+                        if item.get("context_note")
+                        else apk_note
+                    )
+                else:
+                    item["url_classification"] = "SUSPICIOUS"
+                    if item.get("reputation") in {
+                        "INSUFFICIENT_REPUTATION_DATA",
+                        "UNVERIFIED_EXTERNAL_DOMAIN",
+                        "RESERVED_DOCUMENTATION_DOMAIN",
+                        "CROSS_DOMAIN_REDIRECT",
+                        "KNOWN_EVENT_PLATFORM",
+                        "OFFICIAL_PLATFORM_LINK",
+                    }:
+                        item["reputation"] = "UNVERIFIED_APK_DOWNLOAD"
+                    item["risk_score"] = max(float(item.get("risk_score", 0.0)), 58.0)
+                    apk_note = (
+                        f"Destination delivers an Android .apk download ({fname}) from an unverified host."
+                    )
+                    item["context_note"] = (
+                        f"{item.get('context_note', '')} {apk_note}".strip()
+                        if item.get("context_note")
+                        else apk_note
+                    )
+
+            ps = live_meta.get("page_signals") if (live_meta.get("fetch_status") == "OK" and not live_meta.get("is_apk_download")) else None
+            if isinstance(ps, dict):
+                is_official_https = bool(
+                    item.get("is_official")
+                    and item.get("scheme") == "https"
+                    and not live_meta.get("cross_domain_redirect")
+                )
+                host_l = str(item.get("hostname") or "").lower()
+                reg_l = str(item.get("registered_domain") or "").lower()
+                hints = set(ps.get("sensitive_field_hints") or [])
+                cross_forms = list(ps.get("cross_domain_form_actions") or [])
+                raw_client_redirs = [u for u in (ps.get("meta_refresh_url"), ps.get("script_redirect_url")) if u]
+                apk_links = list(ps.get("apk_links") or [])
+                claimed_brands = [str(b) for b in (ps.get("claimed_brands") or [])]
+
+                # On official HTTPS domains, only treat client-side redirects as suspicious if cross-domain
+                if is_official_https:
+                    client_redirs = [
+                        u for u in raw_client_redirs
+                        if (urlparse(u).hostname or "").lower()
+                        and not _is_same_owner_redirect(
+                            host_l,
+                            reg_l,
+                            (urlparse(u).hostname or "").lower(),
+                            self._extract_reg_domain((urlparse(u).hostname or "").lower())
+                            if hasattr(self, "_extract_reg_domain")
+                            else ".".join((urlparse(u).hostname or "").lower().split(".")[-2:]),
+                        )
+                    ]
+                    # Also keep literal IP / localhost redirects
+                    for u in raw_client_redirs:
+                        th = (urlparse(u).hostname or "").strip("[]").lower()
+                        if th in {"localhost", "127.0.0.1", "::1"} and u not in client_redirs:
+                            client_redirs.append(u)
+                else:
+                    client_redirs = raw_client_redirs
+
+                # Distinguish external APK links from same-domain official APK links
+                external_apk_links = [
+                    u for u in apk_links
+                    if (urlparse(u).hostname or "").lower()
+                    and not _is_same_owner_redirect(
+                        host_l,
+                        reg_l,
+                        (urlparse(u).hostname or "").lower(),
+                        ".".join((urlparse(u).hostname or "").lower().split(".")[-2:]),
+                    )
+                ]
+
+                if is_official_https:
+                    # Preserve legitimate official search & same-domain login forms; flag only when paired with OTP/UPI-PIN/cross-domain
+                    otp_harvest_hit = bool(
+                        "otp" in hints
+                        or "cvv" in hints
+                        or (ps.get("page_otp_prompt") and (ps.get("has_password_input") or cross_forms))
+                    )
+                    upi_pay_hit = bool(
+                        "upi_pin" in hints
+                        or bool(ps.get("page_upi_handles"))
+                        or (ps.get("page_upi_pin_or_payment_prompt") and (ps.get("has_password_input") or cross_forms))
+                    )
+                    if (ps.get("has_password_input") and (cross_forms or otp_harvest_hit or upi_pay_hit)) and "PAGE_PASSWORD_FORM" not in item["lexical_flags"]:
+                        item["lexical_flags"].append("PAGE_PASSWORD_FORM")
+                    if otp_harvest_hit and "PAGE_OTP_HARVEST" not in item["lexical_flags"]:
+                        item["lexical_flags"].append("PAGE_OTP_HARVEST")
+                    if upi_pay_hit and "PAGE_UPI_PIN_OR_PAYMENT" not in item["lexical_flags"]:
+                        item["lexical_flags"].append("PAGE_UPI_PIN_OR_PAYMENT")
+                else:
+                    if ps.get("has_password_input") and "PAGE_PASSWORD_FORM" not in item["lexical_flags"]:
+                        item["lexical_flags"].append("PAGE_PASSWORD_FORM")
+                    if (ps.get("page_otp_prompt") or "otp" in hints or "cvv" in hints) and "PAGE_OTP_HARVEST" not in item["lexical_flags"]:
+                        item["lexical_flags"].append("PAGE_OTP_HARVEST")
+                    if (ps.get("page_upi_pin_or_payment_prompt") or "upi_pin" in hints) and "PAGE_UPI_PIN_OR_PAYMENT" not in item["lexical_flags"]:
+                        item["lexical_flags"].append("PAGE_UPI_PIN_OR_PAYMENT")
+
+                if cross_forms and "CROSS_DOMAIN_FORM_ACTION" not in item["lexical_flags"]:
+                    item["lexical_flags"].append("CROSS_DOMAIN_FORM_ACTION")
+
+                if client_redirs and "HTML_CLIENT_REDIRECT" not in item["lexical_flags"]:
+                    item["lexical_flags"].append("HTML_CLIENT_REDIRECT")
+
+                if is_official_https:
+                    if external_apk_links and "HTML_APK_DOWNLOAD_LURE" not in item["lexical_flags"]:
+                        item["lexical_flags"].append("HTML_APK_DOWNLOAD_LURE")
+                    elif apk_links and not external_apk_links:
+                        if "APK_DOWNLOAD_DETECTED" not in item["lexical_flags"]:
+                            item["lexical_flags"].append("APK_DOWNLOAD_DETECTED")
+                        if "APK_DISTRIBUTION_UNVERIFIED" not in item["lexical_flags"]:
+                            item["lexical_flags"].append("APK_DISTRIBUTION_UNVERIFIED")
+                        if item.get("url_classification") not in {"MALICIOUS", "SUSPICIOUS"}:
+                            item["url_classification"] = "VERIFY_FIRST"
+                        item["risk_score"] = max(float(item.get("risk_score", 0.0)), 18.0)
+                else:
+                    if (apk_links or ps.get("page_apk_prompt")) and "HTML_APK_DOWNLOAD_LURE" not in item["lexical_flags"]:
+                        item["lexical_flags"].append("HTML_APK_DOWNLOAD_LURE")
+
+                has_active_page_interaction = bool(
+                    ps.get("has_password_input")
+                    or hints
+                    or ps.get("page_otp_prompt")
+                    or ps.get("page_upi_pin_or_payment_prompt")
+                    or cross_forms
+                    or client_redirs
+                    or (external_apk_links if is_official_https else (apk_links or ps.get("page_apk_prompt")))
+                )
+                if claimed_brands and has_active_page_interaction and not is_official_https:
+                    def _brand_matches_host(brand_label: str) -> bool:
+                        compact = re.sub(r"[^a-z0-9]", "", brand_label.lower())
+                        return bool(compact and (compact in host_l or compact in reg_l))
+
+                    if not any(_brand_matches_host(b) for b in claimed_brands):
+                        if "PAGE_BRAND_MISMATCH" not in item["lexical_flags"]:
+                            item["lexical_flags"].append("PAGE_BRAND_MISMATCH")
+                        if "BRAND_IMPERSONATION" not in item["lexical_flags"]:
+                            item["lexical_flags"].append("BRAND_IMPERSONATION")
+
+                # Validate extracted form actions & client-side redirects lexically/SSRF-wise (zero extra HTTP fetches)
+                extracted_malicious = False
+                for target_u in cross_forms + client_redirs:
+                    try:
+                        tp = urlparse(target_u)
+                        t_scheme = (tp.scheme or "").lower()
+                        t_host = (tp.hostname or "").strip("[]").lower()
+                        if t_scheme not in {"http", "https"}:
+                            continue
+                        if t_host in {"localhost", "127.0.0.1", "::1"}:
+                            if "SSRF_BLOCKED" not in item["lexical_flags"]:
+                                item["lexical_flags"].append("SSRF_BLOCKED")
+                            extracted_malicious = True
+                            continue
+                        try:
+                            lit_ip = ipaddress.ip_address(t_host)
+                            if lit_ip.is_private or lit_ip.is_loopback or lit_ip.is_link_local or lit_ip.is_reserved or lit_ip.is_multicast:
+                                if "SSRF_BLOCKED" not in item["lexical_flags"]:
+                                    item["lexical_flags"].append("SSRF_BLOCKED")
+                                extracted_malicious = True
+                                continue
+                        except ValueError:
+                            pass
+                        t_check = self._inspect_single_url(target_u)
+                        for fl in t_check.get("lexical_flags", []):
+                            if fl in ("BRAND_IMPERSONATION", "SUSPICIOUS_TLD", "RAW_IP_HOST", "HIGH_HOSTNAME_ENTROPY") and fl not in item["lexical_flags"]:
+                                item["lexical_flags"].append(fl)
+                        if t_check.get("url_classification") == "MALICIOUS" or any(
+                            fl in t_check.get("lexical_flags", []) for fl in ("BRAND_IMPERSONATION", "SUSPICIOUS_TLD")
+                        ):
+                            extracted_malicious = True
+                    except Exception:
+                        continue
+
+                l_set = set(item["lexical_flags"])
+                high_conf_page_phish = bool(
+                    extracted_malicious
+                    or ("PAGE_BRAND_MISMATCH" in l_set and (
+                        "PAGE_PASSWORD_FORM" in l_set
+                        or "PAGE_OTP_HARVEST" in l_set
+                        or "PAGE_UPI_PIN_OR_PAYMENT" in l_set
+                        or "CROSS_DOMAIN_FORM_ACTION" in l_set
+                        or "HTML_APK_DOWNLOAD_LURE" in l_set
+                    ))
+                    or ("CROSS_DOMAIN_FORM_ACTION" in l_set and (
+                        "PAGE_PASSWORD_FORM" in l_set
+                        or "PAGE_OTP_HARVEST" in l_set
+                        or "PAGE_UPI_PIN_OR_PAYMENT" in l_set
+                    ))
+                    or ("PAGE_OTP_HARVEST" in l_set and ("PAGE_PASSWORD_FORM" in l_set or "otp" in hints or "cvv" in hints))
+                    or ("PAGE_UPI_PIN_OR_PAYMENT" in l_set and ("upi_pin" in hints or bool(ps.get("page_upi_handles"))))
+                )
+                any_page_risk = bool(
+                    l_set & {
+                        "PAGE_PASSWORD_FORM",
+                        "PAGE_OTP_HARVEST",
+                        "PAGE_UPI_PIN_OR_PAYMENT",
+                        "PAGE_BRAND_MISMATCH",
+                        "CROSS_DOMAIN_FORM_ACTION",
+                        "HTML_CLIENT_REDIRECT",
+                        "HTML_APK_DOWNLOAD_LURE",
+                    }
+                )
+                if high_conf_page_phish:
+                    item["url_classification"] = "MALICIOUS"
+                    item["risk_score"] = max(float(item.get("risk_score", 0.0)), 78.0)
+                elif any_page_risk:
+                    if item.get("url_classification") != "MALICIOUS":
+                        item["url_classification"] = "SUSPICIOUS"
+                    floor_score = 56.0 if ("HTML_APK_DOWNLOAD_LURE" in l_set or "PAGE_OTP_HARVEST" in l_set or "PAGE_UPI_PIN_OR_PAYMENT" in l_set) else 50.0
+                    item["risk_score"] = max(float(item.get("risk_score", 0.0)), floor_score)
 
             item["live_metadata"] = live_meta
             item["destination_preview"] = build_destination_preview(
